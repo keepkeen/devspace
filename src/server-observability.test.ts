@@ -22,6 +22,7 @@ import {
   responseContentLengthForLog,
   toolSurface,
   toolCallOperationId,
+  toolInputValidationText,
   readinessSnapshot,
   safeToolInputValidationIssues,
   projectToolRootLockMode,
@@ -82,6 +83,10 @@ if (!invalidToolInput.success) {
     { code: "unrecognized_keys", path: "(invalid_field)" },
   ]);
   assert.doesNotMatch(JSON.stringify(safeIssues), /PRIVATE_DYNAMIC_NAME|secret-value/u);
+  const safeText = toolInputValidationText("exec_command", invalidToolInput.error);
+  assert.match(safeText, /yieldTimeMs: too_small/u);
+  assert.match(safeText, /environment\.\*: too_big/u);
+  assert.doesNotMatch(safeText, /PRIVATE_DYNAMIC_NAME|secret-value|token=/u);
 }
 const invalidNestedToolInput = z.strictObject({
   files: z.array(z.strictObject({ path: z.string() })),
@@ -106,7 +111,7 @@ assert.equal(responseContentLengthForLog(1234), 1234);
 assert.equal(responseContentLengthForLog("5678"), 5678);
 assert.equal(responseContentLengthForLog(-1), undefined);
 assert.equal(responseContentLengthForLog(["1234"]), undefined);
-const compatibilityInput = {
+const readProcessCompatibilityInput = {
   method: "tools/call",
   params: {
     name: "read_process_output",
@@ -114,14 +119,104 @@ const compatibilityInput = {
       sessionId: 7,
       "yield-timeMs": 3_000,
       maxOutputTokens: 100,
+      tailBytes: 10,
+      limit: 10,
+      maxMatches: 3,
+      scanBytes: 1_000,
     },
   },
 };
-const compatibilityNormalization = normalizeChatGptToolCallInput(compatibilityInput);
-assert.equal(compatibilityNormalization?.tool, "read_process_output");
-assert.deepEqual(compatibilityInput.params.arguments, {
+const readProcessCompatibilityNormalization = normalizeChatGptToolCallInput(
+  readProcessCompatibilityInput,
+);
+assert.equal(readProcessCompatibilityNormalization?.tool, "read_process_output");
+const hostYieldField = "yield-timeMs";
+assert.deepEqual(readProcessCompatibilityNormalization?.fields, [
+  `${hostYieldField}->${hostYieldField.replace("-t", "T")}`,
+  "maxOutputTokens",
+  "tailBytes",
+  "limit",
+  "maxMatches",
+  "scanBytes",
+]);
+assert.deepEqual(readProcessCompatibilityInput.params.arguments, {
   sessionId: 7,
   yieldTimeMs: 3_000,
+});
+const execCompatibilityInput = {
+  method: "tools/call",
+  params: {
+    name: "exec_command",
+    arguments: {
+      operationId: "compat-exec",
+      program: "true",
+      args: [],
+      "yield-timeMs": 3_000,
+      approvalReason: "host-side approval metadata",
+      maxOutputTokens: 100,
+      columns: 80,
+      rows: 24,
+    },
+  },
+};
+assert.equal(normalizeChatGptToolCallInput(execCompatibilityInput)?.tool, "exec_command");
+assert.deepEqual(execCompatibilityInput.params.arguments, {
+  operationId: "compat-exec",
+  program: "true",
+  args: [],
+  yieldTimeMs: 3_000,
+});
+const writeStdinCompatibilityInput = {
+  method: "tools/call",
+  params: {
+    name: "write_stdin",
+    arguments: {
+      operationId: "compat-stdin",
+      sessionId: 7,
+      yieldTimeMs: 3_000,
+      "yield-timeMs": 4_000,
+      maxOutputTokens: 100,
+      columns: 80,
+      rows: 24,
+    },
+  },
+};
+assert.equal(normalizeChatGptToolCallInput(writeStdinCompatibilityInput)?.tool, "write_stdin");
+assert.deepEqual(writeStdinCompatibilityInput.params.arguments, {
+  operationId: "compat-stdin",
+  sessionId: 7,
+});
+const readFilesCompatibilityInput = {
+  method: "tools/call",
+  params: {
+    name: "read_files",
+    arguments: {
+      files: [{ path: "README.md", ref: "host-correlation", unexpected: true }],
+    },
+  },
+};
+assert.deepEqual(normalizeChatGptToolCallInput(readFilesCompatibilityInput), {
+  tool: "read_files",
+  fields: ["files.*.ref"],
+});
+assert.deepEqual(readFilesCompatibilityInput.params.arguments, {
+  files: [{ path: "README.md", unexpected: true }],
+});
+const inspectCompatibilityInput = {
+  method: "tools/call",
+  params: {
+    name: "inspect",
+    arguments: {
+      operations: [{ operation: "ls", path: ".", ref: "host-correlation", unexpected: true }],
+    },
+  },
+};
+assert.deepEqual(normalizeChatGptToolCallInput(inspectCompatibilityInput), {
+  tool: "inspect",
+  fields: ["operations.*.ref"],
+});
+assert.deepEqual(inspectCompatibilityInput.params.arguments, {
+  operations: [{ operation: "ls", path: ".", unexpected: true }],
 });
 assert.ok(Buffer.byteLength(boundedLogHeader("中".repeat(500), 64) ?? "", "utf8") <= 67);
 assert.equal(isLoopbackProxyPeer("127.0.0.1"), true);

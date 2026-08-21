@@ -1190,13 +1190,11 @@ export function toolInputValidationText(
   toolName: string,
   error: z.ZodError,
 ): string {
-  const issues = error.issues.slice(0, MAX_REPORTED_INPUT_ISSUES).map((issue) => {
-    const path = issue.path.length > 0 ? issue.path.join(".") : "(root)";
-    return `${path}: ${issue.message}`;
-  });
-  const omitted = error.issues.length - issues.length;
+  const issues = safeToolInputValidationIssues(error).map(
+    (issue) => `${issue.path}: ${issue.code}`,
+  );
   return `${toolName} arguments are invalid; nothing was executed. ` +
-    `${issues.join("; ")}${omitted > 0 ? `; and ${omitted} more` : ""}`;
+    `${issues.join("; ")}`;
 }
 
 const registerAppTool: typeof registerSdkAppTool = ((...args: unknown[]) => {
@@ -2495,20 +2493,50 @@ export function normalizeChatGptToolCallInput(
     delete request.arguments[field];
     fields.push(field);
   };
+  const rename = (source: string, target: string): void => {
+    if (!Object.hasOwn(request.arguments, source)) return;
+    if (request.arguments[target] === undefined) {
+      request.arguments[target] = request.arguments[source];
+    }
+    delete request.arguments[source];
+    fields.push(`${source}->${target}`);
+  };
+  const removeNestedArrayField = (container: string, field: string): void => {
+    const items = request.arguments[container];
+    if (!Array.isArray(items)) return;
+    let removed = false;
+    for (const item of items) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const record = item as Record<string, unknown>;
+      if (!Object.hasOwn(record, field)) continue;
+      delete record[field];
+      removed = true;
+    }
+    if (removed) fields.push(`${container}.*.${field}`);
+  };
   if (request.name === toolNames.execCommand) {
+    rename("yield-timeMs", "yieldTimeMs");
     remove("approvalReason");
     remove("maxOutputTokens");
+    remove("columns");
+    remove("rows");
+  } else if (request.name === toolNames.writeStdin) {
+    remove("yield-timeMs");
+    remove("yieldTimeMs");
+    remove("maxOutputTokens");
+    remove("columns");
+    remove("rows");
   } else if (request.name === toolNames.readProcessOutput) {
-    if (Object.hasOwn(request.arguments, "yield-timeMs")) {
-      const hostYieldTimeMs = request.arguments["yield-timeMs"];
-      if (request.arguments.yieldTimeMs === undefined) {
-        request.arguments.yieldTimeMs = hostYieldTimeMs;
-      }
-      delete request.arguments["yield-timeMs"];
-      fields.push("yield-timeMs->yieldTimeMs");
-    }
+    rename("yield-timeMs", "yieldTimeMs");
     remove("maxOutputTokens");
     remove("tailBytes");
+    remove("limit");
+    remove("maxMatches");
+    remove("scanBytes");
+  } else if (request.name === toolNames.readFiles) {
+    removeNestedArrayField("files", "ref");
+  } else if (request.name === toolNames.inspect) {
+    removeNestedArrayField("operations", "ref");
   }
   return fields.length > 0 ? { tool: request.name, fields } : undefined;
 }
@@ -8620,11 +8648,12 @@ function createServerWithStateLease(
         if (!toolCall || !toolInputSchema) return false;
         const parsed = toolInputSchema.safeParse(toolCall.arguments);
         if (parsed.success) return false;
+        const validationIssues = safeToolInputValidationIssues(parsed.error);
         logEvent(config.logging, "warn", "tool_input_rejected", {
           requestId,
           tool: toolCall.name,
           issues: parsed.error.issues.length,
-          validationIssues: safeToolInputValidationIssues(parsed.error),
+          validationIssues,
         });
         sendCallToolErrorResult(
           res,
@@ -8635,6 +8664,11 @@ function createServerWithStateLease(
             operationId: toolCallOperationId(req.body),
             mutation: toolCallIsMutation(req.body),
             recovery: "correct_and_retry",
+            retryable: true,
+            safeToRetry: true,
+            phase: "not_started",
+            effectsKnown: true,
+            details: { validationIssues },
           },
         );
         return true;

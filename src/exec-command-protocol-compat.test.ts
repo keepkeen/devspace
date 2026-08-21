@@ -482,8 +482,6 @@ try {
 
   for (const [id, field, value] of [
     [170, "background", true],
-    [172, "columns", 100],
-    [173, "rows", 40],
   ] as const) {
     assertInvalidInput(resultOf(await rawToolCall(origin, id, "exec_command", {
       operationId: `removed-exec-${field}`,
@@ -498,6 +496,9 @@ try {
     args: [],
     approvalReason: "host-side approval metadata",
     maxOutputTokens: 100,
+    "yield-timeMs": 250,
+    columns: 100,
+    rows: 40,
   }));
   assert.notEqual(
     chatGptExecCompatibility.isError,
@@ -511,13 +512,7 @@ try {
     yieldTimeMs: 249,
   })));
   for (const [id, tool, args] of [
-    [176, "write_stdin", { operationId: "removed-columns", sessionId: 1, columns: 80 }],
-    [177, "write_stdin", { operationId: "removed-rows", sessionId: 1, rows: 24 }],
-    [178, "write_stdin", { operationId: "removed-yield", sessionId: 1, yieldTimeMs: 0 }],
     [179, "read_process_output", { sessionId: 1, yieldTimeMs: 0 }],
-    [180, "read_process_output", { outputId: "x", limit: 1 }],
-    [192, "read_process_output", { outputId: "x", scanBytes: 1 }],
-    [193, "read_process_output", { outputId: "x", maxMatches: 1 }],
   ] as const) {
     assertInvalidInput(resultOf(await rawToolCall(origin, id, tool, args)));
   }
@@ -530,6 +525,9 @@ try {
       mode: "tail",
       tailBytes: 1,
       maxOutputTokens: 100,
+      limit: 1,
+      scanBytes: 1,
+      maxMatches: 1,
     },
   ));
   assert.notEqual(
@@ -558,13 +556,36 @@ try {
     "skill_cursor_fields_invalid",
   );
 
-  for (const [id, tool, args] of [
-    [187, "read_files", { files: [{ path: "complete", ref: "legacy" }] }],
-    [188, "read_files", { files: [{ path: "complete", unexpected: true }] }],
-    [189, "inspect", { operations: [{ operation: "ls", ref: "legacy" }] }],
-    [190, "inspect", { operations: [{ operation: "glob", pattern: "*", unexpected: true }] }],
+  const chatGptReadCompatibility = resultOf(await rawToolCall(origin, 187, "read_files", {
+    files: [{ path: "nested/fixture.txt", ref: "legacy" }],
+  }));
+  assert.notEqual(
+    chatGptReadCompatibility.isError,
+    true,
+    JSON.stringify(chatGptReadCompatibility),
+  );
+  const chatGptInspectCompatibility = resultOf(await rawToolCall(origin, 189, "inspect", {
+    operations: [{ operation: "ls", path: "nested", ref: "legacy" }],
+  }));
+  assert.notEqual(
+    chatGptInspectCompatibility.isError,
+    true,
+    JSON.stringify(chatGptInspectCompatibility),
+  );
+  for (const [id, tool, args, path] of [
+    [188, "read_files", { files: [{ path: "complete", unexpected: true }] }, "files.*.unexpected"],
+    [190, "inspect", { operations: [{ operation: "glob", pattern: "*", unexpected: true }] }, "operations.*.unexpected"],
   ] as const) {
-    assertInvalidInput(resultOf(await rawToolCall(origin, id, tool, args)));
+    const invalid = resultOf(await rawToolCall(origin, id, tool, args));
+    assertInvalidInput(invalid);
+    const error = (invalid.structuredContent as {
+      error?: {
+        safeToRetry?: unknown;
+        validationIssues?: unknown;
+      };
+    } | undefined)?.error;
+    assert.equal(error?.safeToRetry, true);
+    assert.deepEqual(error?.validationIssues, [{ code: "unrecognized_keys", path }]);
   }
 
   assertInvalidInput(resultOf(await rawToolCall(origin, 195, "show_changes", {
