@@ -354,8 +354,8 @@ try {
   const execCommandInput = toolsList.tools.find((tool) => tool.name === "exec_command")
     ?.inputSchema as { properties?: Record<string, unknown> } | undefined;
   assert.deepEqual(Object.keys(execCommandInput?.properties ?? {}).sort(), [
-    "args", "closeStdin", "command", "environment", "operationId", "program", "shell",
-    "stdin", "timeoutMs", "tty", "workingDirectory",
+    "args", "closeStdin", "command", "environment", "holdProjectLock", "operationId", "program", "shell",
+    "stdin", "timeoutMs", "tty", "workingDirectory", "yieldTimeMs",
   ]);
   const writeStdinInput = toolsList.tools.find((tool) => tool.name === "write_stdin")
     ?.inputSchema as { properties?: Record<string, unknown> } | undefined;
@@ -365,7 +365,7 @@ try {
   const readProcessInput = toolsList.tools.find((tool) => tool.name === "read_process_output")
     ?.inputSchema as { properties?: Record<string, unknown> } | undefined;
   assert.deepEqual(Object.keys(readProcessInput?.properties ?? {}).sort(), [
-    "cursor", "ignoreCase", "mode", "offset", "outputId", "query", "sessionId",
+    "cursor", "ignoreCase", "mode", "offset", "outputId", "query", "sessionId", "yieldTimeMs",
   ]);
   const listProjectsTool = toolsList.tools.find((tool) => tool.name === "list_projects");
   assert.match(

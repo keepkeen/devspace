@@ -12,6 +12,7 @@ import {
   CURRENT_DATABASE_SCHEMA_VERSION,
 } from "./db/canonical-schema.js";
 import {
+  REFRESH_TOKEN_REPLAY_GRACE_SECONDS,
   SingleUserOAuthProvider,
   type OAuthAuditEvent,
 } from "./oauth-provider.js";
@@ -57,6 +58,7 @@ try {
   await testDatabaseConfiguration(join(root, "database-configuration"));
   testPersistenceAndTokenHashing(join(root, "persistence"));
   testAuthorizationGrantCoexistence(join(root, "grant-coexistence"));
+  testAuthorizationGrantRootHotExpansion(join(root, "grant-root-hot-expansion"));
   await testProjectCentricRequestAuthorization(join(root, "project-centric-authorization"));
   testAuthorizationLimitPersistence(join(root, "authorization-limits"));
   testExpiredTokenCleanup(join(root, "expiration"));
@@ -567,6 +569,71 @@ function testAuthorizationGrantCoexistence(stateDir: string): void {
     } finally {
       database.close();
     }
+  } finally {
+    oauth.close();
+  }
+}
+
+function testAuthorizationGrantRootHotExpansion(stateDir: string): void {
+  const oauth = new SqliteOAuthStore(stateDir);
+  const clients = new SqliteOAuthClientsStore(oauth, oauthConfig.allowedRedirectHosts);
+  try {
+    const client = clients.registerClient({
+      redirect_uris: [redirectUri],
+      client_name: "Hot root expansion",
+    });
+    const grant = oauth.createAuthorizationGrant({
+      clientId: client.client_id,
+      scopes: ["project:read"],
+      allowedRootIds: ["root-first"],
+    });
+    oauth.saveAccessToken("hot-expansion-access", {
+      clientId: client.client_id,
+      grantId: grant.grantId,
+      principalId: grant.principalId,
+      authorizationEpoch: grant.authorizationEpoch,
+      scopes: ["project:read"],
+      expiresAt: Math.floor(Date.now() / 1_000) + 3_600,
+    });
+
+    const expanded = oauth.expandAuthorizationGrantRoots(
+      grant.grantId,
+      ["root-second", "root-second"],
+    );
+    assert.ok(expanded);
+    assert.equal(expanded.changed, true);
+    assert.equal(expanded.tokensPreserved, true);
+    assert.deepEqual(expanded.addedRootIds, ["root-second"]);
+    assert.deepEqual(expanded.grant.allowedRootIds, ["root-first", "root-second"]);
+    assert.equal(expanded.grant.authorizationEpoch, grant.authorizationEpoch);
+    assert.ok(oauth.getAccessToken("hot-expansion-access"));
+    assert.deepEqual(
+      oauth.validateAndTouchAuthorizationGrant({
+        grantId: grant.grantId,
+        clientId: grant.clientId,
+        principalId: grant.principalId,
+        authorizationEpoch: grant.authorizationEpoch,
+        scopes: ["project:read"],
+      })?.allowedRootIds,
+      ["root-first", "root-second"],
+    );
+    assert.deepEqual(
+      oauth.listActiveAuthorizationGrants().map((record) => record.grantId),
+      [grant.grantId],
+    );
+
+    const replay = oauth.expandAuthorizationGrantRoots(grant.grantId, ["root-second"]);
+    assert.ok(replay);
+    assert.equal(replay.changed, false);
+    assert.deepEqual(replay.addedRootIds, []);
+    assert.throws(
+      () => oauth.expandAuthorizationGrantRoots(grant.grantId, ["*"]),
+      /Wildcard root authorization/u,
+    );
+    assert.equal(
+      oauth.expandAuthorizationGrantRoots("grant-missing", ["root-second"]),
+      undefined,
+    );
   } finally {
     oauth.close();
   }
@@ -1294,6 +1361,38 @@ async function testRefreshReplayRevokesFamily(stateDir: string): Promise<void> {
       mcpUrl,
     );
     assert.ok(refreshed.refresh_token);
+
+    await assert.rejects(
+      provider.exchangeRefreshToken(
+        client,
+        issued.refresh_token,
+        [...DEFAULT_DEVSPACE_OAUTH_SCOPES],
+        mcpUrl,
+      ),
+      /already rotated/iu,
+    );
+    assert.equal(
+      auditEvents.some((event) =>
+        event.event === "oauth_refresh_token_duplicate_rejected" &&
+        event.connectionPrincipalId === initialContext.connectionPrincipalId),
+      true,
+    );
+    assert.deepEqual(boundaryChanges, []);
+    assert.ok(await provider.verifyAccessToken(refreshed.access_token));
+
+    const database = openDatabase(stateDir);
+    try {
+      database.sqlite.prepare(`
+        update oauth_refresh_token_tombstones
+        set consumed_at = ?
+        where token_hash = ?
+      `).run(
+        Math.floor(Date.now() / 1_000) - REFRESH_TOKEN_REPLAY_GRACE_SECONDS - 1,
+        createHash("sha256").update(issued.refresh_token).digest("base64url"),
+      );
+    } finally {
+      database.close();
+    }
 
     await assert.rejects(
       provider.exchangeRefreshToken(

@@ -255,6 +255,7 @@ h1 {
 }
 .inline-banner.error { border-color: #e5c2bf; background: var(--danger-soft); color: var(--danger); }
 .inline-banner.warning { border-color: #e1cfa7; background: var(--warning-soft); color: #725018; }
+.inline-banner.success { border-color: #bdd9c7; background: var(--success-soft); color: #255f3d; }
 .inline-banner.neutral { border-color: var(--border); background: var(--surface-muted); color: var(--text-secondary); }
 
 .notice {
@@ -397,6 +398,74 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 .order-index { color: var(--text-tertiary); font-size: 10px; font-weight: 700; }
 .empty-copy { margin: -2px 0 15px; }
 
+.grant-roots-editor { display: grid; gap: 16px; }
+.grant-roots-editor > .field { max-width: 760px; }
+.grant-root-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.grant-root-columns > div {
+  min-width: 0;
+  padding: 15px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-muted);
+}
+.grant-root-columns h4 {
+  margin: 0 0 11px;
+  font-size: 12px;
+}
+.grant-root-list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  gap: 8px;
+  list-style: none;
+}
+.grant-root-list li, .grant-root-choices label {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.grant-root-list strong, .grant-root-choices strong { font-size: 12px; }
+.grant-root-list code, .grant-root-choices code {
+  display: block;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.grant-root-choices { display: grid; gap: 8px; }
+.grant-root-choices label {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  cursor: pointer;
+}
+.grant-root-choices input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
+  accent-color: var(--ink);
+}
+.grant-root-choices span { min-width: 0; }
+.grant-root-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.grant-root-actions p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
 .field-grid { display: grid; padding: 22px 23px 25px; }
 .two-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
 .limits-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 23px 20px; }
@@ -518,6 +587,11 @@ input[aria-invalid="true"] { border-color: var(--danger); }
   line-height: 1.5;
 }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+
+@media (max-width: 720px) {
+  .grant-root-columns { grid-template-columns: 1fr; }
+  .grant-root-actions { align-items: stretch; flex-direction: column; }
+}
 
 .centered-state {
   display: grid;

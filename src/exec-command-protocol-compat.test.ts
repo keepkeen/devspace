@@ -59,6 +59,8 @@ const config = loadConfig({
   DEVSPACE_LOG_FORMAT: "json",
   DEVSPACE_MCP_HTTP_TRANSPORT: "stateless",
   DEVSPACE_OAUTH_SCOPES: FULL_DEVSPACE_OAUTH_SCOPES.join(","),
+  DEVSPACE_MAX_PROCESS_SESSIONS: "1",
+  DEVSPACE_MAX_PROCESS_SESSIONS_PER_WORKSPACE: "1",
 });
 const oauthClientId = seedClient();
 
@@ -84,6 +86,8 @@ try {
   assert.ok(readProcessOutputTool);
   assert.match(String(execTool.description), /prefer program plus args/u);
   assert.match(String(execTool.description), /shell=true only when shell syntax is required/u);
+  assert.match(String(execTool.description), /releases Project serialization automatically/u);
+  assert.match(String(execTool.description), /holdProjectLock/u);
   assert.match(String(execTool.description), /detached\/background wrappers/u);
   assert.deepEqual(execTool.inputSchema?.required, ["operationId"]);
   assert.deepEqual(
@@ -97,16 +101,30 @@ try {
   }
   for (const removed of [
     "executionRef", "invocation", "cmd", "workdir", "env", "close_stdin",
-    "yield_time_ms", "timeout_ms", "max_output_tokens", "network",
+    "yield_time_ms", "timeout_ms", "max_output_tokens", "network", "background",
   ]) {
     assert.equal(execTool.inputSchema?.properties?.[removed], undefined, removed);
   }
   for (const current of [
     "program", "args", "shell", "command", "workingDirectory", "stdin",
-    "closeStdin", "tty", "environment", "timeoutMs",
+    "closeStdin", "holdProjectLock", "yieldTimeMs", "tty", "environment", "timeoutMs",
   ]) {
     assert.ok(execTool.inputSchema?.properties?.[current], current);
   }
+  assert.deepEqual(execTool.inputSchema?.properties?.yieldTimeMs, {
+    type: "integer",
+    minimum: 250,
+    maximum: 30_000,
+  });
+  assert.deepEqual(execTool.inputSchema?.properties?.holdProjectLock, {
+    type: "boolean",
+    const: true,
+  });
+  assert.deepEqual(readProcessOutputTool.inputSchema?.properties?.yieldTimeMs, {
+    type: "integer",
+    minimum: 250,
+    maximum: 30_000,
+  });
 
   const opened = resultOf(await rawToolCall(origin, 2, "project_control", {
     action: "open",
@@ -179,6 +197,24 @@ try {
     (interactive.structuredContent as { sessionId?: unknown } | undefined)?.sessionId,
   );
   assert.ok(Number.isSafeInteger(sessionId) && sessionId > 0);
+
+  const quotaLimited = resultOf(await rawToolCall(origin, 81, "exec_command", {
+    operationId: "quota-retry",
+    program: "true",
+    args: [],
+  }));
+  assert.equal(quotaLimited.isError, true);
+  assert.deepEqual(
+    (quotaLimited.structuredContent as { error?: unknown } | undefined)?.error,
+    {
+      code: "process_session_limit",
+      operationId: "quota-retry",
+      safeToRetry: true,
+      recovery: "wait_for_process_slot",
+      phase: "not_started",
+      effectsKnown: true,
+    },
+  );
 
   const firstWrite = resultOf(await rawToolCall(origin, 7, "write_stdin", {
     operationId: "stdin-1",
@@ -258,11 +294,22 @@ try {
     ),
     /seen:quit/u,
   );
+  const retriedAfterSlotReleased = resultOf(await rawToolCall(origin, 82, "exec_command", {
+    operationId: "quota-retry",
+    program: "true",
+    args: [],
+  }));
+  assert.notEqual(
+    retriedAfterSlotReleased.isError,
+    true,
+    JSON.stringify(retriedAfterSlotReleased),
+  );
 
   const polling = resultOf(await rawToolCall(origin, 10, "exec_command", {
     operationId: "polling",
     program: process.execPath,
     args: ["-e", "setTimeout(() => process.stdout.write('done' + 'x'.repeat(50000)), 1500)"],
+    yieldTimeMs: 250,
   }));
   assert.notEqual(polling.isError, true, JSON.stringify(polling));
   const pollingSessionId = Number(
@@ -283,6 +330,8 @@ try {
   );
   const polled = resultOf(await rawToolCall(origin, 12, "read_process_output", {
     sessionId: pollingSessionId,
+    "yield-timeMs": 3_000,
+    maxOutputTokens: 100,
   }));
   assert.notEqual(polled.isError, true, JSON.stringify(polled));
   assert.equal(
@@ -432,11 +481,9 @@ try {
   assertInvalidInput(networkOption);
 
   for (const [id, field, value] of [
-    [171, "approvalReason", "removed"],
+    [170, "background", true],
     [172, "columns", 100],
     [173, "rows", 40],
-    [174, "yieldTimeMs", 0],
-    [175, "maxOutputTokens", 100],
   ] as const) {
     assertInvalidInput(resultOf(await rawToolCall(origin, id, "exec_command", {
       operationId: `removed-exec-${field}`,
@@ -445,19 +492,51 @@ try {
       [field]: value,
     })));
   }
+  const chatGptExecCompatibility = resultOf(await rawToolCall(origin, 171, "exec_command", {
+    operationId: "chatgpt-exec-compatibility",
+    program: "true",
+    args: [],
+    approvalReason: "host-side approval metadata",
+    maxOutputTokens: 100,
+  }));
+  assert.notEqual(
+    chatGptExecCompatibility.isError,
+    true,
+    JSON.stringify(chatGptExecCompatibility),
+  );
+  assertInvalidInput(resultOf(await rawToolCall(origin, 174, "exec_command", {
+    operationId: "yield-below-public-minimum",
+    program: "true",
+    args: [],
+    yieldTimeMs: 249,
+  })));
   for (const [id, tool, args] of [
     [176, "write_stdin", { operationId: "removed-columns", sessionId: 1, columns: 80 }],
     [177, "write_stdin", { operationId: "removed-rows", sessionId: 1, rows: 24 }],
     [178, "write_stdin", { operationId: "removed-yield", sessionId: 1, yieldTimeMs: 0 }],
     [179, "read_process_output", { sessionId: 1, yieldTimeMs: 0 }],
     [180, "read_process_output", { outputId: "x", limit: 1 }],
-    [191, "read_process_output", { outputId: "x", tailBytes: 1 }],
     [192, "read_process_output", { outputId: "x", scanBytes: 1 }],
     [193, "read_process_output", { outputId: "x", maxMatches: 1 }],
-    [194, "read_process_output", { outputId: "x", maxOutputTokens: 1 }],
   ] as const) {
     assertInvalidInput(resultOf(await rawToolCall(origin, id, tool, args)));
   }
+  const chatGptTailCompatibility = resultOf(await rawToolCall(
+    origin,
+    191,
+    "read_process_output",
+    {
+      outputId: pollingOutputId,
+      mode: "tail",
+      tailBytes: 1,
+      maxOutputTokens: 100,
+    },
+  ));
+  assert.notEqual(
+    chatGptTailCompatibility.isError,
+    true,
+    JSON.stringify(chatGptTailCompatibility),
+  );
 
   for (const [id, args] of [
     [181, { action: "search", query: "testing" }],

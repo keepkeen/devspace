@@ -94,6 +94,8 @@ const runtimeManager = {
 };
 let revokeCount = 0;
 let rootsReloadCount = 0;
+let grantRootExpansionCount = 0;
+const testGrantRootId = `root_${"a".repeat(43)}`;
 const backendClient = {
   diagnostics: async () => ({
     generatedAt: "2026-07-22T00:00:00.000Z",
@@ -106,6 +108,35 @@ const backendClient = {
   reloadAllowedRoots: async () => {
     rootsReloadCount += 1;
     return { reloaded: true };
+  },
+  grantRootAuthorizations: async () => ({
+    generatedAt: "2026-08-11T00:00:00.000Z",
+    projects: [{ rootId: testGrantRootId, label: "hot-project", path: hotAllowedRoot }],
+    grants: [{
+      grantRef: "grant_123456789abc",
+      oauthClientRef: "oauth_123456789abc",
+      clientName: "ChatGPT",
+      createdAt: "2026-08-10T00:00:00.000Z",
+      lastUsedAt: "2026-08-11T00:00:00.000Z",
+      authorizationEpoch: 1,
+      authorizedRootIds: [],
+      unavailableRootCount: 0,
+      wildcard: false,
+    }],
+  }),
+  expandGrantRootAuthorization: async (input: { grantRef: string; rootIds: string[] }) => {
+    grantRootExpansionCount += 1;
+    return {
+      ok: true,
+      expansion: {
+        status: "expanded",
+        grantRef: input.grantRef,
+        addedRootIds: input.rootIds,
+        authorizedRootIds: input.rootIds,
+        changed: true,
+        tokensPreserved: true,
+      },
+    };
   },
   revokeAllClientsAndTokens: async () => {
     revokeCount += 1;
@@ -323,6 +354,40 @@ try {
   assert.equal(bundle.status, 200);
   assert.match(String(bundle.headers["content-disposition"]), /attachment/);
   assert.doesNotMatch(bundle.body, /must-be-redacted|"pid"\s*:\s*999/);
+
+  const grantRoots = await request(url, {
+    path: "/api/security/root-authorizations",
+    headers: { cookie },
+  });
+  assert.equal(grantRoots.status, 200);
+  assert.equal(JSON.parse(grantRoots.body).grants[0].grantRef, "grant_123456789abc");
+  const missingGrantRootsCsrf = await request(url, {
+    method: "POST",
+    path: "/api/security/root-authorizations/expand",
+    headers: { cookie, origin, "content-type": "application/json" },
+    body: JSON.stringify({
+      grantRef: "grant_123456789abc",
+      rootIds: [testGrantRootId],
+    }),
+  });
+  assert.equal(missingGrantRootsCsrf.status, 403);
+  const expandedGrantRoots = await request(url, {
+    method: "POST",
+    path: "/api/security/root-authorizations/expand",
+    headers: {
+      cookie,
+      origin,
+      "content-type": "application/json",
+      "x-devspace-admin-csrf": sessionBody.csrfToken,
+    },
+    body: JSON.stringify({
+      grantRef: "grant_123456789abc",
+      rootIds: [testGrantRootId],
+    }),
+  });
+  assert.equal(expandedGrantRoots.status, 200);
+  assert.equal(JSON.parse(expandedGrantRoots.body).expansion.tokensPreserved, true);
+  assert.equal(grantRootExpansionCount, 1);
 
   const revoke = await request(url, {
     method: "POST",

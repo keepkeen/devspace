@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { z } from "zod";
 import {
   USE_PROJECT_ANNOTATIONS,
   SAVE_PROGRESS_ANNOTATIONS,
@@ -8,6 +9,7 @@ import {
   modelReadProvenanceForSkillSource,
   containsBatchedToolCall,
   jsonRpcRequestId,
+  normalizeChatGptToolCallInput,
   isExpectedPiToolError,
   processEnvironmentViolation,
   processCallSucceeded,
@@ -17,9 +19,11 @@ import {
   requiredOAuthScopesForToolCall,
   requiredOAuthScopesForTool,
   recoverableProjectExecutionError,
+  responseContentLengthForLog,
   toolSurface,
   toolCallOperationId,
   readinessSnapshot,
+  safeToolInputValidationIssues,
   projectToolRootLockMode,
   projectAppAssetPaths,
   shouldAttachWidget,
@@ -35,6 +39,7 @@ import {
   isLoopbackProxyPeer,
   logEvent,
   oauthClientRef,
+  oauthGrantRef,
   originForLog,
   refererForLog,
   workspaceActivityRef,
@@ -58,6 +63,38 @@ logEvent({
 }, "warn", "silent_console_audit_test", { reason: "test" });
 assert.equal(silentAuditEntries.length, 1);
 assert.equal(silentAuditEntries[0]?.event, "silent_console_audit_test");
+const invalidToolInput = z.strictObject({
+  yieldTimeMs: z.number().int().min(250).max(30_000),
+  environment: z.record(z.string(), z.string().max(3)),
+}).safeParse({
+  yieldTimeMs: 0,
+  environment: { PRIVATE_DYNAMIC_NAME: "secret-value" },
+  unexpected: true,
+  "token=secret-value": true,
+});
+assert.equal(invalidToolInput.success, false);
+if (!invalidToolInput.success) {
+  const safeIssues = safeToolInputValidationIssues(invalidToolInput.error);
+  assert.deepEqual(safeIssues, [
+    { code: "too_small", path: "yieldTimeMs" },
+    { code: "too_big", path: "environment.*" },
+    { code: "unrecognized_keys", path: "unexpected" },
+    { code: "unrecognized_keys", path: "(invalid_field)" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(safeIssues), /PRIVATE_DYNAMIC_NAME|secret-value/u);
+}
+const invalidNestedToolInput = z.strictObject({
+  files: z.array(z.strictObject({ path: z.string() })),
+}).safeParse({ files: [{ path: "README.md", ref: "secret-value" }] });
+assert.equal(invalidNestedToolInput.success, false);
+if (!invalidNestedToolInput.success) {
+  const safeIssues = safeToolInputValidationIssues(invalidNestedToolInput.error);
+  assert.deepEqual(safeIssues, [{
+    code: "unrecognized_keys",
+    path: "files.*.ref",
+  }]);
+  assert.equal(JSON.stringify(safeIssues).includes("secret-value"), false);
+}
 assert.equal(originForLog("https://user:secret@example.com/path?q=token"), "https://example.com");
 assert.equal(
   refererForLog("https://user:secret@example.com/path?q=token#fragment"),
@@ -65,6 +102,27 @@ assert.equal(
 );
 assert.equal(contentLengthForLog("1234"), 1234);
 assert.equal(contentLengthForLog("invalid"), undefined);
+assert.equal(responseContentLengthForLog(1234), 1234);
+assert.equal(responseContentLengthForLog("5678"), 5678);
+assert.equal(responseContentLengthForLog(-1), undefined);
+assert.equal(responseContentLengthForLog(["1234"]), undefined);
+const compatibilityInput = {
+  method: "tools/call",
+  params: {
+    name: "read_process_output",
+    arguments: {
+      sessionId: 7,
+      "yield-timeMs": 3_000,
+      maxOutputTokens: 100,
+    },
+  },
+};
+const compatibilityNormalization = normalizeChatGptToolCallInput(compatibilityInput);
+assert.equal(compatibilityNormalization?.tool, "read_process_output");
+assert.deepEqual(compatibilityInput.params.arguments, {
+  sessionId: 7,
+  yieldTimeMs: 3_000,
+});
 assert.ok(Buffer.byteLength(boundedLogHeader("中".repeat(500), 64) ?? "", "utf8") <= 67);
 assert.equal(isLoopbackProxyPeer("127.0.0.1"), true);
 assert.equal(isLoopbackProxyPeer("127.12.34.56"), true);
@@ -78,6 +136,9 @@ assert.match(connectionRef("principal-a") ?? "", /^conn_[a-f0-9]{12}$/u);
 assert.equal(oauthClientRef("oauth-client-a"), oauthClientRef("oauth-client-a"));
 assert.notEqual(oauthClientRef("oauth-client-a"), oauthClientRef("oauth-client-b"));
 assert.match(oauthClientRef("oauth-client-a") ?? "", /^oauth_[a-f0-9]{12}$/u);
+assert.equal(oauthGrantRef("grant-a"), oauthGrantRef("grant-a"));
+assert.notEqual(oauthGrantRef("grant-a"), oauthGrantRef("grant-b"));
+assert.match(oauthGrantRef("grant-a") ?? "", /^grant_[a-f0-9]{12}$/u);
 assert.equal(
   workspaceActivityRef("principal-a", "ws_project_a"),
   workspaceActivityRef("principal-a", "ws_project_a"),
@@ -96,6 +157,7 @@ const auditKeyB = Buffer.alloc(32, 2);
 assert.equal(connectionRef("principal-a", auditKeyA), connectionRef("principal-a", auditKeyA));
 assert.notEqual(connectionRef("principal-a", auditKeyA), connectionRef("principal-a", auditKeyB));
 assert.notEqual(oauthClientRef("client-a", auditKeyA), oauthClientRef("client-a", auditKeyB));
+assert.notEqual(oauthGrantRef("grant-a", auditKeyA), oauthGrantRef("grant-a", auditKeyB));
 assert.notEqual(
   workspaceActivityRef("principal-a", "ws_project_a", auditKeyA),
   workspaceActivityRef("principal-a", "ws_project_a", auditKeyB),

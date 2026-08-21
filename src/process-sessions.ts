@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants as osConstants } from "node:os";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import {
@@ -35,6 +35,9 @@ export const MAX_PROCESS_INPUT_BYTES = 1024 * 1024;
 export interface StartCommandInput {
   connectionPrincipalId: string;
   workspaceId: string;
+  actorId?: string;
+  /** Canonical Project root used to recover an active background process from a later execution. */
+  projectRoot?: string;
   command: ProcessCommand;
   cwd: string;
   environment?: Record<string, string>;
@@ -49,6 +52,8 @@ export interface StartCommandInput {
   /** Initial standard input. When provided, stdin is closed by default after writing. */
   stdin?: string;
   closeStdin?: boolean;
+  /** Keep Project write serialization until the process tree exits. */
+  holdProjectLock?: boolean;
   /** Retain the operation's workspace-root lease immediately after child spawn. */
   retainWorkspaceRootLease?: () => WorkspaceRootLease;
   activity?: {
@@ -122,6 +127,8 @@ export interface PreparedProcessInput {
 export interface WriteStdinInput {
   connectionPrincipalId: string;
   workspaceId: string;
+  actorId?: string;
+  projectRoot?: string;
   sessionId: number;
   chars?: string;
   columns?: number;
@@ -164,7 +171,21 @@ export interface ProcessSnapshot {
   managedDaemon?: boolean;
   /** The user explicitly released root serialization while the daemon remains tracked. */
   rootLeaseDetached?: boolean;
+  /** The still-running command was automatically promoted to a managed background process. */
+  background?: boolean;
+  /** Project write serialization no longer follows this still-running process. */
+  projectLockReleased?: boolean;
   startFailure?: ProcessStartFailure;
+}
+
+export interface BackgroundProcessSummary {
+  sessionId: number;
+  status: "running";
+  background: true;
+  projectLockReleased: true;
+  workingDirectory: string;
+  wallTimeMs: number;
+  stdinClosed: boolean;
 }
 
 export class UnknownProcessSessionError extends Error {
@@ -173,6 +194,20 @@ export class UnknownProcessSessionError extends Error {
   constructor() {
     super("The process session is no longer available.");
     this.name = "UnknownProcessSessionError";
+  }
+}
+
+export class ProcessSessionLimitError extends Error {
+  readonly code = "process_session_limit";
+
+  constructor(
+    readonly limit: number,
+    readonly scope: "global" | "workspace",
+  ) {
+    super(scope === "workspace"
+      ? `Running process limit reached for this Project (${limit}).`
+      : `Running process limit reached (${limit}).`);
+    this.name = "ProcessSessionLimitError";
   }
 }
 
@@ -205,6 +240,8 @@ interface ProcessSession {
   id: number;
   connectionPrincipalId: string;
   workspaceId: string;
+  actorId?: string;
+  projectRoot?: string;
   commandMode: ProcessCommandMode;
   cwd: string;
   instructionScopePaths: string[];
@@ -231,6 +268,8 @@ interface ProcessSession {
   rootExited: boolean;
   treeExitPollMs: number;
   rootLeaseDetached: boolean;
+  background: boolean;
+  projectLockReleased: boolean;
   startFailure?: ProcessStartFailure;
   outputId?: string;
   totalOutputBytes: number;
@@ -646,14 +685,15 @@ export class ProcessSessionManager {
     if (this.closingWorkspaces.has(workspaceKey(input.connectionPrincipalId, input.workspaceId))) {
       throw new Error("Project execution runtime is closing and cannot start new processes.");
     }
-    if (this.sessions.size >= this.maxSessions) {
-      throw new Error(`Process session limit reached (${this.maxSessions}).`);
+    const runningSessions = Array.from(this.sessions.values()).filter((session) => session.running);
+    if (runningSessions.length >= this.maxSessions) {
+      throw new ProcessSessionLimitError(this.maxSessions, "global");
     }
-    const workspaceSessions = Array.from(this.sessions.values()).filter(
+    const workspaceSessions = runningSessions.filter(
       (session) => session.connectionPrincipalId === input.connectionPrincipalId && session.workspaceId === input.workspaceId,
     ).length;
     if (workspaceSessions >= this.maxSessionsPerWorkspace) {
-      throw new Error(`Process session limit reached for this Project (${this.maxSessionsPerWorkspace}).`);
+      throw new ProcessSessionLimitError(this.maxSessionsPerWorkspace, "workspace");
     }
     const runtimeLimitMs = this.resolveRuntimeLimitMs(input.runtimeLimitMs);
     assertProcessInputSize(input.stdin);
@@ -723,13 +763,26 @@ export class ProcessSessionManager {
     const yieldTimeMs = boundedInteger(input.yieldTimeMs, DEFAULT_EXEC_YIELD_MS, MAX_COMMAND_YIELD_MS);
     await this.waitForExit(session, yieldTimeMs);
 
+    if (session.running && !session.startFailure && !input.holdProjectLock) {
+      session.background = true;
+      this.ensureDurableOutput(session);
+      session.projectLockReleased = this.releaseWorkspaceRootLease(session);
+    }
+
     const snapshot = this.consume(session, input.maxOutputTokens);
     if (!session.running) this.removeSession(session.id);
     return snapshot;
   }
 
   async write(input: WriteStdinInput): Promise<ProcessSnapshot> {
-    const session = this.getOwnedSession(input.connectionPrincipalId, input.workspaceId, input.sessionId);
+    const session = this.getOwnedSession(
+      input.connectionPrincipalId,
+      input.workspaceId,
+      input.sessionId,
+      input.projectRoot,
+      input.actorId,
+    );
+    const recoveredFromAnotherExecution = session.workspaceId !== input.workspaceId;
     if (
       input.preparedInput &&
       input.preparedInput.expectedRevision !== session.inputRevision
@@ -815,6 +868,7 @@ export class ProcessSessionManager {
     }
 
     const snapshot = this.consume(session, input.maxOutputTokens);
+    if (recoveredFromAnotherExecution) snapshot.outputId = undefined;
     if (!session.running) this.removeSession(session.id);
     return snapshot;
   }
@@ -871,8 +925,16 @@ export class ProcessSessionManager {
     connectionPrincipalId: string,
     workspaceId: string,
     sessionId: number,
+    projectRoot?: string,
+    actorId?: string,
   ): ProcessInstructionContext {
-    const session = this.getOwnedSession(connectionPrincipalId, workspaceId, sessionId);
+    const session = this.getOwnedSession(
+      connectionPrincipalId,
+      workspaceId,
+      sessionId,
+      projectRoot,
+      actorId,
+    );
     return {
       cwd: session.cwd,
       scopePaths: [...session.instructionScopePaths],
@@ -891,11 +953,25 @@ export class ProcessSessionManager {
     }
   }
 
-  interruptWorkspace(connectionPrincipalId: string, workspaceId: string): number[] {
+  interruptWorkspace(
+    connectionPrincipalId: string,
+    workspaceId: string,
+    projectRoot?: string,
+    actorId?: string,
+  ): number[] {
     const sessions = Array.from(this.sessions.values()).filter(
       (session) => session.running &&
         session.connectionPrincipalId === connectionPrincipalId &&
-        session.workspaceId === workspaceId,
+        (
+          session.workspaceId === workspaceId ||
+          Boolean(
+            session.background &&
+            projectRoot &&
+            session.projectRoot === projectRoot &&
+            actorId &&
+            session.actorId === actorId
+          )
+        ),
     );
     for (const session of sessions) {
       session.cancelRequested = true;
@@ -942,6 +1018,31 @@ export class ProcessSessionManager {
     return Array.from(this.sessions.values()).some(
       (session) => session.running && session.connectionPrincipalId === connectionPrincipalId && session.workspaceId === workspaceId,
     );
+  }
+
+  listBackground(
+    connectionPrincipalId: string,
+    actorId: string,
+    projectRoot: string,
+  ): BackgroundProcessSummary[] {
+    return Array.from(this.sessions.values())
+      .filter((session) =>
+        session.running &&
+        session.background &&
+        session.projectLockReleased &&
+        session.connectionPrincipalId === connectionPrincipalId &&
+        session.actorId === actorId &&
+        session.projectRoot === projectRoot
+      )
+      .map((session) => ({
+        sessionId: session.id,
+        status: "running" as const,
+        background: true as const,
+        projectLockReleased: true as const,
+        workingDirectory: relative(projectRoot, session.cwd) || ".",
+        wallTimeMs: Date.now() - session.startedAt,
+        stdinClosed: session.stdinClosed,
+      }));
   }
 
   usageSnapshot(): ProcessSessionUsageSnapshot {
@@ -996,6 +1097,8 @@ export class ProcessSessionManager {
       id: this.nextSessionId++,
       connectionPrincipalId: input.connectionPrincipalId,
       workspaceId: input.workspaceId,
+      ...(input.actorId ? { actorId: input.actorId } : {}),
+      ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
       commandMode: typeof input.command === "string" ? "shell" : "program",
       cwd: input.cwd,
       instructionScopePaths: [...new Set(
@@ -1020,6 +1123,8 @@ export class ProcessSessionManager {
       rootExited: false,
       treeExitPollMs: INITIAL_TREE_EXIT_POLL_MS,
       rootLeaseDetached: false,
+      background: false,
+      projectLockReleased: false,
       ...(input.activity ? { activity: input.activity } : {}),
       exitPromise,
       resolveExit,
@@ -1436,8 +1541,26 @@ export class ProcessSessionManager {
       rootExited: session.rootExited,
       managedDaemon: session.running && session.rootExited,
       rootLeaseDetached: session.rootLeaseDetached,
+      background: session.background,
+      projectLockReleased: session.projectLockReleased,
       startFailure: session.startFailure,
     };
+  }
+
+  private ensureDurableOutput(session: ProcessSession): void {
+    if (!this.outputStore || session.outputId || session.outputStorageError) return;
+    try {
+      session.outputId = this.outputStore.create({
+        connectionPrincipalId: session.connectionPrincipalId,
+        workspaceId: session.workspaceId,
+      });
+    } catch (error) {
+      session.outputStorageError = "unavailable";
+      this.onOutputStorageError?.(error, {
+        connectionPrincipalId: session.connectionPrincipalId,
+        workspaceId: session.workspaceId,
+      });
+    }
   }
 
   private flushDurableOutput(session: ProcessSession): void {
@@ -1561,10 +1684,25 @@ export class ProcessSessionManager {
     }
   }
 
-  private getOwnedSession(connectionPrincipalId: string, workspaceId: string, sessionId: number): ProcessSession {
+  private getOwnedSession(
+    connectionPrincipalId: string,
+    workspaceId: string,
+    sessionId: number,
+    projectRoot?: string,
+    actorId?: string,
+  ): ProcessSession {
     const session = this.sessions.get(sessionId);
     if (!session) throw unknownProcessSessionError(sessionId);
-    if (session.connectionPrincipalId !== connectionPrincipalId || session.workspaceId !== workspaceId) {
+    const sameWorkspace = session.workspaceId === workspaceId;
+    const recoverableBackground = Boolean(
+      session.running &&
+      session.background &&
+      projectRoot &&
+      session.projectRoot === projectRoot &&
+      actorId &&
+      session.actorId === actorId,
+    );
+    if (session.connectionPrincipalId !== connectionPrincipalId || (!sameWorkspace && !recoverableBackground)) {
       throw unknownProcessSessionError(sessionId);
     }
     return session;
@@ -1581,10 +1719,11 @@ export class ProcessSessionManager {
     this.sessions.delete(sessionId);
   }
 
-  private releaseWorkspaceRootLease(session: ProcessSession): void {
+  private releaseWorkspaceRootLease(session: ProcessSession): boolean {
     const release = session.releaseWorkspaceRootLease;
     session.releaseWorkspaceRootLease = undefined;
     release?.();
+    return release !== undefined;
   }
 
   private resolveRuntimeLimitMs(requestedRuntimeMs: number | undefined): number {

@@ -2,6 +2,7 @@ import { request as httpRequest } from "node:http";
 import {
   internalConfigReloadToken,
   internalDiagnosticsToken,
+  internalGrantRootExpansionToken,
   internalRevocationToken,
 } from "./internal-auth.js";
 import type { SecurityKeyring } from "./security-credentials.js";
@@ -21,6 +22,8 @@ export class AdminBackendProxyError extends Error {
 
 export interface AdminBackendClient {
   diagnostics(): Promise<unknown>;
+  grantRootAuthorizations(): Promise<unknown>;
+  expandGrantRootAuthorization(input: { grantRef: string; rootIds: string[] }): Promise<unknown>;
   reloadAllowedRoots(): Promise<unknown>;
   revokeAllClientsAndTokens(): Promise<unknown>;
 }
@@ -39,6 +42,7 @@ export class HttpAdminBackendClient implements AdminBackendClient {
   private readonly port: number;
   private readonly internalToken: string;
   private readonly configReloadToken: string;
+  private readonly grantRootExpansionToken: string;
   private readonly revocationToken: string;
   private readonly configReloadTimeoutMs: number;
 
@@ -46,6 +50,9 @@ export class HttpAdminBackendClient implements AdminBackendClient {
     this.port = options.port;
     this.internalToken = deriveInternalAdminToken(options.keys.internalDiagnostics);
     this.configReloadToken = internalConfigReloadToken(options.keys.internalConfigReload);
+    this.grantRootExpansionToken = internalGrantRootExpansionToken(
+      options.keys.internalConfigReload,
+    );
     this.revocationToken = internalRevocationToken(options.keys.internalRevocation);
     this.configReloadTimeoutMs = Math.min(
       2_147_000_000,
@@ -65,6 +72,27 @@ export class HttpAdminBackendClient implements AdminBackendClient {
       this.configReloadToken,
       this.configReloadTimeoutMs,
     ));
+  }
+
+  async grantRootAuthorizations(): Promise<unknown> {
+    return this.request(
+      "GET",
+      "/internal/security/root-authorizations",
+      undefined,
+      this.grantRootExpansionToken,
+    );
+  }
+
+  async expandGrantRootAuthorization(input: {
+    grantRef: string;
+    rootIds: string[];
+  }): Promise<unknown> {
+    return this.request(
+      "POST",
+      "/internal/security/root-authorizations/expand",
+      input,
+      this.grantRootExpansionToken,
+    );
   }
 
   async revokeAllClientsAndTokens(): Promise<unknown> {

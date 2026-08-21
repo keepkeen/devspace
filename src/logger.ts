@@ -204,6 +204,15 @@ export function oauthClientRef(
   return hash ? `oauth_${hash}` : undefined;
 }
 
+/** Stable, privacy-safe reference for one OAuth authorization grant. */
+export function oauthGrantRef(
+  grantId: string | undefined,
+  key?: string | Uint8Array,
+): string | undefined {
+  const hash = identifierHash(grantId, key, "oauth-grant");
+  return hash ? `grant_${hash}` : undefined;
+}
+
 /**
  * Stable reference for work performed through one local connection principal
  * and Workspace handle. This is an operational activity key, not a ChatGPT

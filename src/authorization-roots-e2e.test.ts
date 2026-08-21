@@ -9,7 +9,9 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { authorizationRootId } from "./authorization-roots.js";
+import { AuditEventStore } from "./audit-events.js";
 import { loadConfig } from "./config.js";
+import { internalGrantRootExpansionToken } from "./internal-auth.js";
 import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
 import { createServer } from "./server.js";
 import { SqliteWorkspaceStore } from "./workspace-store.js";
@@ -57,7 +59,8 @@ const config = loadConfig({
   PORT: "1",
 });
 
-const principal = seedGrant(accessToken, rootA, "Owner");
+const seeded = seedGrant(accessToken, rootA, "Owner");
+const principal = seeded.principalId;
 const workspaceStore = new SqliteWorkspaceStore(stateDir);
 try {
   workspaceStore.createSession({
@@ -73,7 +76,9 @@ try {
 
 const running = createServer(config);
 const httpServer = createHttpServer(running.app);
+const controlServer = createHttpServer(running.controlApp);
 const origin = await listen(httpServer);
+const controlOrigin = await listen(controlServer);
 const clients: Client[] = [];
 
 try {
@@ -124,14 +129,91 @@ try {
     },
     _meta: hostMeta,
   }));
+
+  const grantRootsHeaders = {
+    "x-devspace-internal-token": internalGrantRootExpansionToken(
+      config.oauth.keys.internalConfigReload,
+    ),
+  };
+  const grantRootsSnapshot = await (await fetch(
+    new URL("/internal/security/root-authorizations", controlOrigin),
+    { headers: grantRootsHeaders },
+  )).json() as {
+    grants: Array<{ grantRef: string; authorizedRootIds: string[] }>;
+  };
+  assert.equal(grantRootsSnapshot.grants.length, 1);
+  assert.deepEqual(grantRootsSnapshot.grants[0]?.authorizedRootIds, [projectRef]);
+  const expandedResponse = await fetch(
+    new URL("/internal/security/root-authorizations/expand", controlOrigin),
+    {
+      method: "POST",
+      headers: { ...grantRootsHeaders, "content-type": "application/json" },
+      body: JSON.stringify({
+        grantRef: grantRootsSnapshot.grants[0]?.grantRef,
+        rootIds: [ungrantedProjectRef],
+      }),
+    },
+  );
+  assert.equal(expandedResponse.status, 200);
+  const expanded = await expandedResponse.json() as {
+    expansion: { changed: boolean; tokensPreserved: boolean; addedRootIds: string[] };
+  };
+  assert.equal(expanded.expansion.changed, true);
+  assert.equal(expanded.expansion.tokensPreserved, true);
+  assert.deepEqual(expanded.expansion.addedRootIds, [ungrantedProjectRef]);
+  const auditStore = new AuditEventStore(stateDir);
+  try {
+    const [auditEvent] = auditStore.query({ event: "oauth_grant_roots_expanded" });
+    assert.equal(auditEvent?.operationRef, grantRootsSnapshot.grants[0]?.grantRef);
+    assert.deepEqual(auditEvent?.details, {
+      tokensPreserved: true,
+      added: 1,
+      changed: true,
+    });
+  } finally {
+    auditStore.close();
+  }
+
+  const hotList = await client.callTool({ name: "list_projects", arguments: {} });
+  assertSucceeded(hotList);
+  const hotProjects = (hotList.structuredContent as {
+    projects?: Array<{ projectRef?: unknown }>;
+  } | undefined)?.projects;
+  assert.equal(hotProjects?.length, 2);
+  assert.equal(
+    hotProjects?.some((project) => project.projectRef === ungrantedProjectRef),
+    true,
+  );
+  const hotSelected = await client.callTool({
+    name: "project_control",
+    arguments: {
+      action: "open",
+      projectRef: ungrantedProjectRef,
+      operationId: "hot-expanded-root-execution",
+    },
+    _meta: hostMeta,
+  });
+  assertSucceeded(hotSelected);
+  const hotRead = await client.callTool({
+    name: "read_files",
+    arguments: { files: [{ path: "payload.txt" }] },
+    _meta: hostMeta,
+  });
+  assertSucceeded(hotRead);
+  assert.match(JSON.stringify(hotRead.structuredContent), /ungranted/u);
 } finally {
   for (const client of clients.reverse()) await client.close().catch(() => undefined);
+  await closeHttpServer(controlServer);
   await closeHttpServer(httpServer);
   await running.close();
   await rm(root, { recursive: true, force: true });
 }
 
-function seedGrant(accessToken: string, authorizedRoot: string, clientName: string): string {
+function seedGrant(
+  accessToken: string,
+  authorizedRoot: string,
+  clientName: string,
+): { principalId: string; grantId: string; authorizationEpoch: number } {
   const store = new SqliteOAuthStore(stateDir);
   try {
     const client = new SqliteOAuthClientsStore(
@@ -170,7 +252,11 @@ function seedGrant(accessToken: string, authorizedRoot: string, clientName: stri
         resource,
       },
     });
-    return grant.principalId;
+    return {
+      principalId: grant.principalId,
+      grantId: grant.grantId,
+      authorizationEpoch: grant.authorizationEpoch,
+    };
   } finally {
     store.close();
   }

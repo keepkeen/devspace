@@ -254,7 +254,7 @@ function parseResourceLimits(
   );
   const maxProcessSessions = parsePositiveInteger(
     env.DEVSPACE_MAX_PROCESS_SESSIONS,
-    configured?.maxProcessSessions ?? 32,
+    configured?.maxProcessSessions ?? 64,
     "DEVSPACE_MAX_PROCESS_SESSIONS",
     RESOURCE_LIMIT_MAXIMUMS.maxProcessSessions,
   );
@@ -266,7 +266,7 @@ function parseResourceLimits(
     maxProcessSessions,
     maxProcessSessionsPerWorkspace: parsePositiveInteger(
       env.DEVSPACE_MAX_PROCESS_SESSIONS_PER_WORKSPACE,
-      configured?.maxProcessSessionsPerWorkspace ?? 8,
+      configured?.maxProcessSessionsPerWorkspace ?? 64,
       "DEVSPACE_MAX_PROCESS_SESSIONS_PER_WORKSPACE",
       RESOURCE_LIMIT_MAXIMUMS.maxProcessSessionsPerWorkspace,
     ),

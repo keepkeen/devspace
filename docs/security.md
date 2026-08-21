@@ -150,7 +150,9 @@ tokens, executions, transports, or Project selection.
 Revoking or expiring one grant affects only that grant. Its tracked executions
 and processes are closed through the durable cleanup path, retained process
 output and review state are retired, and Project files and Git state are left
-untouched. Refresh-token replay revokes only the replayed grant.
+untouched. A consumed refresh token is always rejected. Reuse during the
+bounded ChatGPT propagation window does not revoke the valid replacement
+grant; replay after that window revokes only the replayed grant.
 Owner-password rotation and the authenticated `revokeAll` operation remain
 intentional global emergency actions.
 
@@ -175,6 +177,15 @@ tool. A `projectRef` is a selector, not a credential.
 Access and refresh tokens are bearer credentials. Protect them in transit with
 HTTPS, never log them, and do not place them in shell history or repository
 content.
+
+The loopback-only admin panel may explicitly add currently configured Project
+root IDs to one selected active OAuth grant. The operation is additive-only,
+CSRF-protected, authenticated through a domain-separated internal control token,
+and audited with privacy-safe client/grant references. It deliberately preserves
+the grant epoch and bearer tokens, so a token already held by that client gains
+the newly approved Project on its next request. Global allowed-root changes never
+perform this expansion automatically. Project removal is excluded from this hot
+path because it also requires execution, process, and workspace cleanup.
 
 ## Public and local listeners
 
@@ -239,6 +250,12 @@ send input, close stdin, or interrupt.
 `read_process_output` performs live polling and retained-output reads without
 mutating process input. Process count, retention, and cleanup limits prevent
 unbounded server-side accumulation.
+When a command is still running after its initial wait, DevSpace releases
+Project write serialization automatically while continuing to track the
+process, unless `holdProjectLock:true` was explicitly requested. This is a
+concurrency choice, not a sandbox: the background process may race later tools
+or external editors. Active background handles are recoverable only by the same
+connection principal for the same canonical Project root.
 The process session captures trusted execution/Thread/Actor identity at start.
 When a running command later reaches a terminal state, DevSpace writes only a
 sanitized outcome and retained/lost-output recovery state to that exact Thread's
@@ -338,6 +355,8 @@ Keep the following out of logs and repositories:
 Use `DEVSPACE_LOG_SHELL_COMMANDS=1` only when command previews are intentionally
 acceptable. Audit and diagnostic output should remain bounded and sanitized,
 but operators must still review it before sharing.
+Schema-rejection diagnostics record only bounded issue codes and sanitized
+field paths. They omit submitted values and collapse dynamic nested keys.
 
 `GET /healthz` is a liveness check. `GET /readyz` is a readiness check and
 should not expose credentials or local file contents.

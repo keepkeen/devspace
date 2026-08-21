@@ -166,8 +166,9 @@ selects Projects within that ceiling.
 After adding a root:
 
 1. verify the root in the local admin panel or `config get`;
-2. call `list_projects`;
-3. if the Project is not authorized, approve a new grant and select it;
+2. in the local admin panel, select the intended active ChatGPT OAuth grant and
+   explicitly hot-authorize the new Project, or approve a new grant through OAuth;
+3. call `list_projects` again in the existing ChatGPT connection;
 4. call `project_control(action=open)` directly for one Project, or
    `list_projects → project_control(action=open)` when several are approved.
 
@@ -252,13 +253,15 @@ with a different request body is rejected.
 
 ## Project root is busy
 
-Another DevSpace write or tracked command holds the root lock. An interactive or
-background command may keep the lease until its process tree exits or is cleaned
-up.
+Another DevSpace write, a command still inside its initial wait, or a command
+started with `holdProjectLock:true` holds the root lock.
 
-Wait or finish the owning process. Do not bypass the lock by running a second
-DevSpace instance against the same checkout. External editors are not covered
-by this lock, so file-version checks still matter.
+When the initial wait ends and a command is still running, DevSpace releases
+serialization automatically and continues to manage its session and output.
+Use `holdProjectLock:true` only for a command that requires exclusivity until
+exit. Do not use shell `&`, `nohup`, or another DevSpace instance to bypass the
+lock. Background and external writes can race later operations, so file-version
+checks still matter.
 
 ## A command can access paths outside the Project
 
@@ -281,8 +284,9 @@ Do not assume a Unix shell is present on Windows.
 
 ## Command output is truncated
 
-DevSpace applies fixed bounded inline-output and wait budgets. A long-running
-command may return a process handle instead of waiting for completion.
+DevSpace applies a fixed bounded inline-output budget. `exec_command` and live
+process polling accept `yieldTimeMs` from 250 through 30000 to control only the
+current call's wait; a long-running command may still return a process handle.
 
 Use:
 

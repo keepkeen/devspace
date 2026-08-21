@@ -5,6 +5,7 @@ import { probeBackendReadiness } from "./admin-runtime.js";
 import {
   internalConfigReloadToken,
   internalDiagnosticsToken,
+  internalGrantRootExpansionToken,
   internalRevocationToken,
 } from "./internal-auth.js";
 import {
@@ -21,6 +22,7 @@ let revocationCount = 0;
 let loggedRevocationCount = 0;
 let rootsReloadCount = 0;
 let rootsCleanupPending = 0;
+let grantRootExpansionCount = 0;
 let publicListenerBound = true;
 let controlListenerBound = true;
 let activeRevocationGates = 0;
@@ -88,6 +90,36 @@ const options: RuntimeControlPlaneOptions = {
     firstEventAt: "2026-07-25T00:00:00.000Z",
     lastEventAt: "2026-07-27T00:00:00.000Z",
   }),
+  grantRootAuthorizations: () => ({
+    generatedAt: "2026-08-11T00:00:00.000Z",
+    projects: [{
+      rootId: `root_${"a".repeat(43)}`,
+      label: "project-a",
+      path: "/project-a",
+    }],
+    grants: [{
+      grantRef: "grant_123456789abc",
+      oauthClientRef: "oauth_123456789abc",
+      clientName: "ChatGPT",
+      createdAt: "2026-08-10T00:00:00.000Z",
+      lastUsedAt: "2026-08-11T00:00:00.000Z",
+      authorizationEpoch: 1,
+      authorizedRootIds: [],
+      unavailableRootCount: 0,
+      wildcard: false,
+    }],
+  }),
+  expandGrantRootAuthorization: ({ grantRef, rootIds }) => {
+    grantRootExpansionCount += 1;
+    return {
+      status: "expanded",
+      grantRef,
+      addedRootIds: rootIds,
+      authorizedRootIds: rootIds,
+      changed: true,
+      tokensPreserved: true,
+    };
+  },
   reloadAllowedRoots: async () => {
     rootsReloadCount += 1;
     return {
@@ -235,6 +267,53 @@ try {
     quarantined: 1,
     closed: 1,
   });
+
+  const grantRootsToken = internalGrantRootExpansionToken(ownerToken);
+  assert.equal(
+    (await fetch(`${controlOrigin}/internal/security/root-authorizations`)).status,
+    404,
+  );
+  assert.equal((await fetch(`${controlOrigin}/internal/security/root-authorizations`, {
+    headers,
+  })).status, 404);
+  const grantRootsResponse = await fetch(
+    `${controlOrigin}/internal/security/root-authorizations`,
+    { headers: { "x-devspace-internal-token": grantRootsToken } },
+  );
+  assert.equal(grantRootsResponse.status, 200);
+  assert.equal(grantRootsResponse.headers.get("cache-control"), "no-store");
+  assert.equal((await grantRootsResponse.json() as any).grants[0].grantRef, "grant_123456789abc");
+  const grantExpansionUrl = `${controlOrigin}/internal/security/root-authorizations/expand`;
+  assert.equal((await fetch(grantExpansionUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      grantRef: "grant_123456789abc",
+      rootIds: [`root_${"a".repeat(43)}`],
+    }),
+  })).status, 404);
+  assert.equal((await fetch(grantExpansionUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-devspace-internal-token": grantRootsToken,
+    },
+    body: JSON.stringify({ grantRef: "invalid", rootIds: [] }),
+  })).status, 400);
+  const grantExpansionResponse = await fetch(grantExpansionUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-devspace-internal-token": grantRootsToken,
+    },
+    body: JSON.stringify({
+      grantRef: "grant_123456789abc",
+      rootIds: [`root_${"a".repeat(43)}`],
+    }),
+  });
+  assert.equal(grantExpansionResponse.status, 200);
+  assert.equal((await grantExpansionResponse.json() as any).expansion.tokensPreserved, true);
+  assert.equal(grantRootExpansionCount, 1);
 
   assert.equal((await fetch(`${controlOrigin}/internal/project-worktrees`)).status, 404);
   assert.equal((await fetch(

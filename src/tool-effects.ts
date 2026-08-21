@@ -22,6 +22,7 @@ export interface ProcessSubmittedEffect {
   stdinBytes: number;
   closeStdin: boolean;
   interrupt: boolean;
+  holdProjectLock?: boolean;
   detachRootLease?: boolean;
   resize?: {
     columns?: number;
@@ -39,6 +40,8 @@ export interface ProcessObservedEffect {
   rootExited: boolean;
   managedDaemon: boolean;
   rootLeaseDetached: boolean;
+  background: boolean;
+  projectLockReleased: boolean;
 }
 
 export interface ProcessEffect {
@@ -97,6 +100,7 @@ function createProcessEffects(
         stdinBytes: submitted.stdinBytes,
         closeStdin: submitted.closeStdin,
         interrupt: submitted.interrupt,
+        ...(submitted.holdProjectLock ? { holdProjectLock: true } : {}),
         ...(submitted.detachRootLease ? { detachRootLease: true } : {}),
         ...(submitted.resize === undefined ? {} : {
           resize: {
@@ -117,6 +121,8 @@ function createProcessEffects(
         rootExited: snapshot.rootExited === true,
         managedDaemon: snapshot.managedDaemon === true,
         rootLeaseDetached: snapshot.rootLeaseDetached === true,
+        background: snapshot.background === true,
+        projectLockReleased: snapshot.projectLockReleased === true,
       },
       untrackedSideEffects: true,
     },

@@ -61,6 +61,12 @@ test("persistent audit events are queryable, bounded, and omit unsafe fields", (
       tool: "read",
       connectionRef: "conn_abc",
       success: true,
+      holdProjectLock: false,
+      background: true,
+      projectLockReleased: true,
+      responseContentLength: 321,
+      headersSent: true,
+      requestAborted: false,
       tokensPreserved: true,
       clientsPreserved: true,
     });
@@ -88,7 +94,13 @@ test("persistent audit events are queryable, bounded, and omit unsafe fields", (
     });
     const successes = store.query({ event: "tool_call", connectionRef: "conn_abc" });
     assert.deepEqual(successes[0]?.details, {
+      background: true,
       clientsPreserved: true,
+      headersSent: true,
+      holdProjectLock: false,
+      projectLockReleased: true,
+      requestAborted: false,
+      responseContentLength: 321,
       success: true,
       tokensPreserved: true,
     });

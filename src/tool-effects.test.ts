@@ -64,6 +64,7 @@ const startInput = {
     stdinBytes: 12,
     closeStdin: false,
     interrupt: false,
+    holdProjectLock: true,
   },
   snapshot: runningSnapshot,
 };
@@ -81,6 +82,8 @@ assert.deepEqual(createProcessStartEffects(startInput), {
       rootExited: false,
       managedDaemon: false,
       rootLeaseDetached: false,
+      background: false,
+      projectLockReleased: false,
     },
     untrackedSideEffects: true,
   },
@@ -122,6 +125,8 @@ assert.deepEqual(interactEffects.process, {
     rootExited: false,
     managedDaemon: false,
     rootLeaseDetached: false,
+    background: false,
+    projectLockReleased: false,
   },
   untrackedSideEffects: true,
 });
@@ -155,6 +160,8 @@ assert.deepEqual(detachedDaemonEffects.process?.observed, {
   rootExited: true,
   managedDaemon: true,
   rootLeaseDetached: true,
+  background: false,
+  projectLockReleased: false,
 });
 const serializedProcessEffects = JSON.stringify(interactEffects);
 assert.equal(serializedProcessEffects.includes("secret command output"), false);

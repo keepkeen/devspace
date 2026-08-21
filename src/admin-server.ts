@@ -281,6 +281,50 @@ async function handleApiRequest(
     }
     return;
   }
+  if (pathname === "/api/security/root-authorizations" && request.method === "GET") {
+    try {
+      sendJson(response, 200, await context.backendClient.grantRootAuthorizations());
+    } catch (error) {
+      throwBackendProxyError(error);
+    }
+    return;
+  }
+  if (
+    pathname === "/api/security/root-authorizations/expand" &&
+    request.method === "POST"
+  ) {
+    const csrfToken = singleHeader(request, CSRF_HEADER);
+    if (!csrfToken || !secretsEqual(csrfToken, session.csrfToken)) {
+      throw new HttpError(403, "invalid_csrf", "The CSRF token is invalid.");
+    }
+    const body = await readJsonBody(request);
+    if (
+      !isRecord(body) ||
+      typeof body.grantRef !== "string" ||
+      !/^grant_[a-f0-9]{12}$/u.test(body.grantRef) ||
+      !Array.isArray(body.rootIds) ||
+      body.rootIds.length < 1 ||
+      body.rootIds.length > 256 ||
+      body.rootIds.some((rootId) =>
+        typeof rootId !== "string" || !/^root_[A-Za-z0-9_-]{43}$/u.test(rootId)
+      )
+    ) {
+      throw new HttpError(
+        400,
+        "invalid_root_authorization_expansion",
+        "Select one active authorization and at least one currently allowed Project.",
+      );
+    }
+    try {
+      sendJson(response, 200, await context.backendClient.expandGrantRootAuthorization({
+        grantRef: body.grantRef,
+        rootIds: [...new Set(body.rootIds as string[])],
+      }));
+    } catch (error) {
+      throwBackendProxyError(error);
+    }
+    return;
+  }
   if (pathname === "/api/diagnostics/bundle" && request.method === "GET") {
     try {
       const config = (await loadAdminConfigSnapshot(context.env)).config;

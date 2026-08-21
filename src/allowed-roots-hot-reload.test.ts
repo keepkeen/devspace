@@ -61,12 +61,18 @@ try {
     stateDir,
     publicBaseUrl: "http://127.0.0.1:7676",
   }, process.env);
-  await waitFor(() => running.config.allowedRoots[0] === canonicalRootB);
-  assert.deepEqual(running.config.allowedRoots, [canonicalRootB]);
+  await waitFor(() => running.config.allowedRoots[0] === rootB);
+  assert.deepEqual(
+    await Promise.all(running.config.allowedRoots.map((root) => realpath(root))),
+    [canonicalRootB],
+  );
 
   await writeFile(join(configDir, "config.json"), "{ invalid json");
   await new Promise((resolveWait) => setTimeout(resolveWait, 700));
-  assert.deepEqual(running.config.allowedRoots, [canonicalRootB]);
+  assert.deepEqual(
+    await Promise.all(running.config.allowedRoots.map((root) => realpath(root))),
+    [canonicalRootB],
+  );
 
   writeDevspaceConfig({
     allowedRoots: [rootA, rootB],
@@ -74,7 +80,10 @@ try {
     publicBaseUrl: "http://127.0.0.1:7676",
   }, process.env);
   await waitFor(() => running.config.allowedRoots.length === 2);
-  assert.deepEqual(running.config.allowedRoots, [canonicalRootA, canonicalRootB]);
+  assert.deepEqual(
+    await Promise.all(running.config.allowedRoots.map((root) => realpath(root))),
+    [canonicalRootA, canonicalRootB],
+  );
 } finally {
   await running.close();
   restoreEnvironment("DEVSPACE_CONFIG_DIR", previousConfigDir);

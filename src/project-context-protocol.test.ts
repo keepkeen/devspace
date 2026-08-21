@@ -103,6 +103,17 @@ const input = {
       privateField: "must-not-copy",
     },
   },
+  activeProcesses: [{
+    sessionId: 42,
+    status: "running",
+    background: true,
+    projectLockReleased: true,
+    workingDirectory: ".",
+    wallTimeMs: 1_250,
+    stdinClosed: false,
+    privateWorkspaceId: execution.workspaceId,
+    command: "must-not-copy",
+  }],
   handoff: {
     ref: "phf1_public-handoff.signature",
     title: "Continue MCP integration",
@@ -132,7 +143,7 @@ const input = {
       revision: execution.revisions.skillRevision,
     },
   },
-} as ProjectContextProtocolInput;
+} as unknown as ProjectContextProtocolInput;
 
 const context = serializeProjectContext(input);
 assert.deepEqual(context.content, [{
@@ -150,6 +161,15 @@ assert.deepEqual(context.structuredContent, {
     serverObserved: { files: 2, additions: 8, removals: 1 },
     untrustedSummary: "Historical summary; revalidate before acting.",
   },
+  activeProcesses: [{
+    sessionId: 42,
+    status: "running",
+    background: true,
+    projectLockReleased: true,
+    workingDirectory: ".",
+    wallTimeMs: 1_250,
+    stdinClosed: false,
+  }],
   instructions: [copiedInstruction],
   nextCursor: continuationCursor,
   diagnostics: {
@@ -181,6 +201,7 @@ assert.doesNotMatch(
   /hash|manifest|skillId|workspaceId|generation|instructionContextId|projectFingerprint|executionId|executionRef|threadId|privateHandoffId|privateOwner|privateField|handoff|mustRevalidate|provenance|offsetBytes|lengthBytes|totalBytes|complete/u,
 );
 assert.equal("thread" in context.structuredContent, false);
+assert.equal(serialized.includes("must-not-copy"), false);
 
 const continuation = serializeProjectContext({
   page: "continuation",

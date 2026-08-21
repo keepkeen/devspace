@@ -60,6 +60,7 @@ or reverse proxy.
 Use it to review and update:
 
 - approved Project roots;
+- additive Project access for one explicitly selected active ChatGPT OAuth grant;
 - the public HTTPS origin;
 - the optional user instruction file;
 - Skills configuration;
@@ -87,6 +88,16 @@ read-only; DevSpace does not start or adopt the tunnel process.
 Choose narrow roots. A root is the maximum local boundary from which Projects
 may be approved; it does not automatically authorize every OAuth connection to
 use every Project.
+
+Adding a global allowed root does not silently expand existing OAuth grants. To
+make a newly configured Project available without reconnecting ChatGPT, open the
+local admin panel, select one active grant under **ChatGPT client Project
+authorization**, select the Project, and confirm the hot authorization. DevSpace
+updates only that grant and preserves its authorization epoch, access token,
+refresh token, and MCP session. Every subsequent MCP request reloads the grant,
+so the next `list_projects` call sees the addition. This control is
+additive-only; removing Project access still requires a separate revocation or
+reauthorization flow so active executions and processes cannot escape cleanup.
 
 After adding a root, approve a new OAuth grant and select the new Project.
 Multiple accounts/connections may keep independent grants active at once,
@@ -317,6 +328,8 @@ The advertised command fields are:
 | `workingDirectory` | Working directory inside the Project selected for the trusted session+Actor. |
 | `environment` | Explicit environment additions. |
 | `stdin` / `closeStdin` | Optional initial process input and close intent. |
+| `holdProjectLock` | Set only to literal `true` when the command must retain exclusive Project access until exit. |
+| `yieldTimeMs` | Optional 250–30000 ms wait for initial output before returning a process snapshot. |
 | `timeoutMs` | Optional semantic runtime limit. |
 | `tty` | Allocate a pseudo-terminal. |
 
@@ -325,10 +338,15 @@ DevSpace does not expose command-policy or network-policy configuration.
 containment, but the child process itself runs with the full file and network
 authority of the DevSpace OS user.
 
+If a command remains running after `yieldTimeMs`, DevSpace automatically turns
+it into managed background work, retains its output, and releases Project write
+serialization unless `holdProjectLock:true` was explicitly requested.
+
 `write_stdin` is mutation-only: it sends input, closes stdin, or interrupts,
 and every call requires `operationId`. Use
 `read_process_output` with `sessionId` for live polling or with `outputId` for
-the first retained-output read.
+the first retained-output read. Live polling also accepts `yieldTimeMs` in the
+same 250–30000 ms range; retained-output reads do not.
 
 Signed continuation cursors retain the initial query and server-owned paging
 budget. A continuation call under the same session+Actor selection passes only
@@ -380,7 +398,8 @@ Common process and request limits include:
 | Variable | Default | Purpose |
 | --- | ---: | --- |
 | `DEVSPACE_RESOURCE_CLEANUP_INTERVAL_SECONDS` | `300` | Sweep interval for inactive resources. |
-| `DEVSPACE_MAX_PROCESS_SESSIONS` | `32` | Maximum retained process sessions. |
+| `DEVSPACE_MAX_PROCESS_SESSIONS` | `64` | Maximum concurrently running process sessions. Completed sessions retained for polling do not consume this limit. |
+| `DEVSPACE_MAX_PROCESS_SESSIONS_PER_WORKSPACE` | `64` | Maximum concurrently running process sessions for one Project execution. |
 | `DEVSPACE_MAX_PROCESS_OUTPUT_FILE_BYTES` | `67108864` | Maximum retained output for one process. |
 | `DEVSPACE_MAX_PROCESS_OUTPUT_STORAGE_BYTES` | `1073741824` | Total retained process-output storage. |
 | `DEVSPACE_COMPLETED_PROCESS_OUTPUT_TTL_SECONDS` | `86400` | Retention time for completed process output. |
@@ -414,6 +433,10 @@ Set `DEVSPACE_LOG_SHELL_COMMANDS=1` only when command previews are safe to
 retain. Logs and audits must never be treated as an appropriate place for Owner
 passwords, OAuth tokens, tunnel credentials, source secrets, or sensitive
 command output.
+
+Rejected tool input logs include bounded `validationIssues` entries containing
+only a Zod issue code and a sanitized field path. Parameter values, dynamic
+record keys, command text, and process input are not recorded.
 
 Boolean environment values accept `1,true,yes,on` and `0,false,no,off`
 case-insensitively. Invalid values fail startup.

@@ -40,6 +40,16 @@ export interface ProjectCheckpointContext {
   untrustedSummary?: string;
 }
 
+export interface ProjectBackgroundProcessContext {
+  sessionId: number;
+  status: "running";
+  background: true;
+  projectLockReleased: true;
+  workingDirectory: string;
+  wallTimeMs: number;
+  stdinClosed: boolean;
+}
+
 export interface ProjectContextDelta {
   [key: string]: unknown;
   instructions: readonly ProjectInstructionItem[];
@@ -90,6 +100,7 @@ export type ProjectContextProtocolInput =
       page: "bootstrap";
       project: ProjectDescriptor;
       checkpoint?: ProjectCheckpointContext;
+      activeProcesses?: readonly ProjectBackgroundProcessContext[];
       contextDelta: ProjectContextDelta;
       diagnostics?: ProjectContextDiagnostics;
     }
@@ -101,6 +112,7 @@ export type ProjectContextProtocolInput =
 export interface ProjectContextBootstrap extends ProjectContextDelta {
   project: ProjectDescriptor;
   checkpoint?: ProjectCheckpointContext;
+  activeProcesses?: readonly ProjectBackgroundProcessContext[];
   diagnostics?: ProjectContextDiagnostics;
 }
 
@@ -180,11 +192,28 @@ export function serializeProjectContext(
           ...(input.checkpoint
             ? { checkpoint: copyProjectCheckpoint(input.checkpoint) }
             : {}),
+          ...(input.activeProcesses?.length
+            ? { activeProcesses: input.activeProcesses.map(copyProjectBackgroundProcess) }
+            : {}),
           ...contextDelta,
           ...(input.diagnostics
             ? { diagnostics: copyProjectContextDiagnostics(input.diagnostics) }
             : {}),
         },
+  };
+}
+
+function copyProjectBackgroundProcess(
+  process: ProjectBackgroundProcessContext,
+): ProjectBackgroundProcessContext {
+  return {
+    sessionId: process.sessionId,
+    status: "running",
+    background: true,
+    projectLockReleased: true,
+    workingDirectory: process.workingDirectory,
+    wallTimeMs: process.wallTimeMs,
+    stdinClosed: process.stdinClosed,
   };
 }
 

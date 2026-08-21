@@ -2,6 +2,7 @@ import express, { Router } from "express";
 import {
   validInternalConfigReloadToken,
   validInternalDiagnosticsToken,
+  validInternalGrantRootExpansionToken,
   validInternalRevocationToken,
 } from "./internal-auth.js";
 import type { RuntimeDiagnostics } from "./runtime-diagnostics.js";
@@ -69,6 +70,42 @@ interface AllowedRootsReloadResult {
   cleanupPending: number;
 }
 
+export interface GrantRootAuthorizationProject {
+  rootId: string;
+  label: string;
+  path: string;
+}
+
+export interface GrantRootAuthorizationRecord {
+  grantRef: string;
+  oauthClientRef: string;
+  clientName: string;
+  createdAt: string;
+  lastUsedAt: string;
+  authorizationEpoch: number;
+  authorizedRootIds: string[];
+  unavailableRootCount: number;
+  wildcard: boolean;
+}
+
+export interface GrantRootAuthorizationSnapshot {
+  generatedAt: string;
+  projects: GrantRootAuthorizationProject[];
+  grants: GrantRootAuthorizationRecord[];
+}
+
+export type GrantRootExpansionResult =
+  | {
+      status: "expanded";
+      grantRef: string;
+      addedRootIds: string[];
+      authorizedRootIds: string[];
+      changed: boolean;
+      tokensPreserved: true;
+    }
+  | { status: "grant_not_found" }
+  | { status: "invalid_roots"; invalidRootIds: string[] };
+
 type GlobalRevocationRelease = () => void;
 
 export interface RuntimeAuditStatus extends AuditEventStoreHealth {
@@ -103,6 +140,11 @@ export interface RuntimeControlPlaneOptions {
   projectExecutionUsage(): ProjectExecutionUsage;
   auditWriteHealth(): Readonly<AuditWriteHealth>;
   auditStatus(): RuntimeAuditStatus;
+  grantRootAuthorizations(): GrantRootAuthorizationSnapshot;
+  expandGrantRootAuthorization(input: {
+    grantRef: string;
+    rootIds: string[];
+  }): GrantRootExpansionResult;
   reloadAllowedRoots(): Promise<AllowedRootsReloadResult>;
   beforeGlobalRevocation():
     | void
@@ -245,6 +287,64 @@ export function createRuntimeControlPlane(options: RuntimeControlPlaneOptions): 
       recentFailures: options.runtimeDiagnostics.snapshot(),
     });
   });
+
+  router.get("/internal/security/root-authorizations", (req, res) => {
+    if (!validInternalGrantRootExpansionToken(
+      options.internalAuth.configReload,
+      req.header("x-devspace-internal-token"),
+    )) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json(options.grantRootAuthorizations());
+  });
+
+  router.post(
+    "/internal/security/root-authorizations/expand",
+    express.json({ limit: "32kb" }),
+    (req, res) => {
+      if (!validInternalGrantRootExpansionToken(
+        options.internalAuth.configReload,
+        req.header("x-devspace-internal-token"),
+      )) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const grantRef = req.body?.grantRef;
+      const rootIds = req.body?.rootIds;
+      if (
+        typeof grantRef !== "string" ||
+        !/^grant_[a-f0-9]{12}$/u.test(grantRef) ||
+        !Array.isArray(rootIds) ||
+        rootIds.length < 1 ||
+        rootIds.length > 256 ||
+        rootIds.some((rootId) =>
+          typeof rootId !== "string" || !/^root_[A-Za-z0-9_-]{43}$/u.test(rootId)
+        )
+      ) {
+        res.status(400).json({ error: "invalid_root_authorization_expansion" });
+        return;
+      }
+      const expansion = options.expandGrantRootAuthorization({
+        grantRef,
+        rootIds: [...new Set(rootIds)],
+      });
+      res.setHeader("Cache-Control", "no-store");
+      if (expansion.status === "grant_not_found") {
+        res.status(404).json({ error: "authorization_grant_not_found" });
+        return;
+      }
+      if (expansion.status === "invalid_roots") {
+        res.status(409).json({
+          error: "authorization_roots_unavailable",
+          invalidRootIds: expansion.invalidRootIds,
+        });
+        return;
+      }
+      res.json({ ok: true, expansion });
+    },
+  );
 
   router.post("/internal/security/revoke", express.json({ limit: "1kb" }), async (req, res) => {
     if (!validInternalRevocationToken(

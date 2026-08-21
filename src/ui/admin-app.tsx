@@ -6,6 +6,8 @@ import type {
   AdminConfigSavedResponse,
   AdminDiagnosticsResponse,
   AdminErrorResponse,
+  AdminGrantRootAuthorizationsResponse,
+  AdminGrantRootExpansionResponse,
   AdminResourceLimits,
   AdminRestartResponse,
   AdminSessionResponse,
@@ -191,6 +193,10 @@ function AdminForm({
   const [diagnosticsState, setDiagnosticsState] = useState<"loading" | "ready" | "error">("loading");
   const [revokeArmed, setRevokeArmed] = useState(false);
   const [revokeState, setRevokeState] = useState<"idle" | "working" | "success" | "error">("idle");
+  const [grantRoots, setGrantRoots] = useState<AdminGrantRootAuthorizationsResponse | null>(null);
+  const [grantRootsState, setGrantRootsState] = useState<"loading" | "ready" | "working" | "success" | "error">("loading");
+  const [selectedGrantRef, setSelectedGrantRef] = useState("");
+  const [selectedGrantRootIds, setSelectedGrantRootIds] = useState<string[]>([]);
   const restartTriggerRef = useRef<HTMLButtonElement>(null);
   const restartDialogRef = useRef<HTMLElement>(null);
 
@@ -226,6 +232,12 @@ function AdminForm({
   const rootsCleanupPending = (activeRuntimeConfig?.allowedRootsCleanupPending ?? 0) > 0;
   const backend = status.runtime?.backend;
   const canRestart = Boolean(backend?.managed && backend.actions?.includes("restart"));
+  const selectedGrant = grantRoots?.grants.find(
+    (grant) => grant.grantRef === selectedGrantRef,
+  );
+  const missingGrantProjects = grantRoots?.projects.filter(
+    (project) => !selectedGrant?.authorizedRootIds.includes(project.rootId),
+  ) ?? [];
 
   useEffect(() => {
     if (!dirty) return;
@@ -355,6 +367,58 @@ function AdminForm({
     }
   }
 
+  function applyGrantRoots(payload: AdminGrantRootAuthorizationsResponse): void {
+    setGrantRoots(payload);
+    setSelectedGrantRef((current) =>
+      payload.grants.some((grant) => grant.grantRef === current)
+        ? current
+        : payload.grants[0]?.grantRef ?? ""
+    );
+  }
+
+  async function refreshGrantRoots(): Promise<void> {
+    setGrantRootsState("loading");
+    try {
+      const payload = await requestJson<AdminGrantRootAuthorizationsResponse>(
+        "/api/security/root-authorizations",
+      );
+      applyGrantRoots(payload);
+      setSelectedGrantRootIds([]);
+      setGrantRootsState("ready");
+    } catch {
+      setGrantRootsState("error");
+    }
+  }
+
+  async function expandSelectedGrantRoots(): Promise<void> {
+    if (!selectedGrant || selectedGrantRootIds.length === 0) return;
+    setGrantRootsState("working");
+    try {
+      await requestJson<AdminGrantRootExpansionResponse>(
+        "/api/security/root-authorizations/expand",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-DevSpace-Admin-CSRF": csrfToken,
+          },
+          body: JSON.stringify({
+            grantRef: selectedGrant.grantRef,
+            rootIds: selectedGrantRootIds,
+          }),
+        },
+      );
+      const payload = await requestJson<AdminGrantRootAuthorizationsResponse>(
+        "/api/security/root-authorizations",
+      );
+      applyGrantRoots(payload);
+      setSelectedGrantRootIds([]);
+      setGrantRootsState("success");
+    } catch {
+      setGrantRootsState("error");
+    }
+  }
+
   async function reloadConfig(): Promise<void> {
     try {
       const payload = await requestJson<AdminConfigEnvelope>("/api/config");
@@ -395,9 +459,11 @@ function AdminForm({
 
   useEffect(() => {
     void refreshDiagnostics();
+    void refreshGrantRoots();
     const recover = (): void => {
       void refreshStatus();
       void refreshDiagnostics();
+      void refreshGrantRoots();
     };
     window.addEventListener("online", recover);
     return () => window.removeEventListener("online", recover);
@@ -446,6 +512,7 @@ function AdminForm({
         restartRequired = result.restartRequired;
         configSaved = true;
         void refreshDiagnostics();
+        void refreshGrantRoots();
       }
 
       if (restartAfterSave) {
@@ -589,8 +656,40 @@ function AdminForm({
             <div className="item-list">
               {config.allowedRoots.map((root, index) => <div className="item-row" key={`${root}-${index}`}><div className="item-value"><code title={root}>{root}</code><FieldMeta path={`allowedRoots.${index}`} overrides={overrides} warnings={warnings} issues={issuesByPath} /></div><button type="button" className="remove-button" onClick={() => removeRoot(index)} aria-label={`移除目录 ${root}`} title={config.allowedRoots.length <= 1 ? "至少保留一个目录" : "会终止相关命令并清除受影响的 Project 绑定；不会删除任何项目文件"} disabled={overrides.includes("allowedRoots") || config.allowedRoots.length <= 1}>移除</button></div>)}
             </div>
-            <AddField id="new-root" label="添加目录" value={newRoot} onChange={(value) => { setNewRoot(value); setRootError(null); }} onAdd={addRoot} placeholder="/Users/you/code/project" help={overrides.includes("allowedRoots") ? "DEVSPACE_ALLOWED_ROOTS 已锁定此项；请修改启动环境并重启后端。" : "请输入本机绝对路径。保存会立即扩大全局上限；现有授权仍需重新审批才能选择新增项目根。"} error={rootError} disabled={overrides.includes("allowedRoots")} />
+            <AddField id="new-root" label="添加目录" value={newRoot} onChange={(value) => { setNewRoot(value); setRootError(null); }} onAdd={addRoot} placeholder="/Users/you/code/project" help={overrides.includes("allowedRoots") ? "DEVSPACE_ALLOWED_ROOTS 已锁定此项；请修改启动环境并重启后端。" : "请输入本机绝对路径。保存会立即扩大全局上限，但不会自动扩展任何已有客户端授权。"} error={rootError} disabled={overrides.includes("allowedRoots")} />
             <p className="field-help">移除目录会终止相关命令并清除受影响的 Project 绑定，但绝不会删除项目文件。</p>
+          </div>
+          <div className="subsection divided grant-roots-section">
+            <div className="subsection-heading"><div><h3>ChatGPT 客户端 Project 授权</h3><p>只给一个明确的活跃 OAuth 授权追加 Project。保存后，现有 token 和 MCP session 保持有效，下一次工具调用立即生效。</p></div><button type="button" className="quiet-button" onClick={() => void refreshGrantRoots()} disabled={grantRootsState === "loading" || grantRootsState === "working"}>{grantRootsState === "loading" ? "加载中…" : "刷新授权"}</button></div>
+            {grantRootsState === "error" && <div className="inline-banner error" role="alert">无法读取或更新客户端授权；请确认后端运行的是支持热授权的版本。</div>}
+            {grantRootsState === "success" && <div className="inline-banner success" role="status">Project 已加入所选客户端授权；无需重新连接或重启。</div>}
+            {grantRoots && grantRoots.grants.length === 0 && <p className="empty-copy">当前没有活跃的 ChatGPT OAuth 授权。</p>}
+            {grantRoots && grantRoots.grants.length > 0 && <div className="grant-roots-editor">
+              <div className="field">
+                <label htmlFor="grant-root-client">目标授权</label>
+                <select id="grant-root-client" value={selectedGrantRef} onChange={(event) => { setSelectedGrantRef(event.target.value); setSelectedGrantRootIds([]); setGrantRootsState("ready"); }} disabled={grantRootsState === "working"}>
+                  {grantRoots.grants.map((grant) => <option key={grant.grantRef} value={grant.grantRef}>{grant.clientName} · {grant.oauthClientRef} · 最近使用 {formatTimestamp(grant.lastUsedAt)}</option>)}
+                </select>
+                {selectedGrant && <p className="field-help mono">{selectedGrant.grantRef} · 创建于 {new Date(selectedGrant.createdAt).toLocaleString()}</p>}
+              </div>
+              {selectedGrant?.wildcard && <div className="inline-banner warning" role="status">这是遗留通配根授权，已经覆盖所有全局允许目录；请通过 OAuth 重新授权为明确的 Project 列表。</div>}
+              {(selectedGrant?.unavailableRootCount ?? 0) > 0 && <div className="inline-banner warning" role="status">该授权还包含 {selectedGrant?.unavailableRootCount} 个已不在全局目录中的历史 root ID；本操作不会恢复或修改它们。</div>}
+              {selectedGrant && !selectedGrant.wildcard && <>
+                <div className="grant-root-columns">
+                  <div>
+                    <h4>当前已授权</h4>
+                    <ul className="grant-root-list">
+                      {grantRoots.projects.filter((project) => selectedGrant.authorizedRootIds.includes(project.rootId)).map((project) => <li key={project.rootId}><strong>{project.label}</strong><code title={project.path}>{project.path}</code></li>)}
+                    </ul>
+                  </div>
+                  <div>
+                    <h4>可追加 Project</h4>
+                    {missingGrantProjects.length === 0 ? <p className="empty-copy">当前全局目录均已授权。</p> : <div className="grant-root-choices">{missingGrantProjects.map((project) => <label key={project.rootId}><input type="checkbox" checked={selectedGrantRootIds.includes(project.rootId)} onChange={(event) => setSelectedGrantRootIds((current) => event.target.checked ? [...current, project.rootId] : current.filter((rootId) => rootId !== project.rootId))} disabled={grantRootsState === "working"} /><span><strong>{project.label}</strong><code title={project.path}>{project.path}</code></span></label>)}</div>}
+                  </div>
+                </div>
+                <div className="grant-root-actions"><p>不会影响其他客户端，也不会撤销现有授权。</p><button type="button" className="primary-button" onClick={() => void expandSelectedGrantRoots()} disabled={selectedGrantRootIds.length === 0 || grantRootsState === "working"}>{grantRootsState === "working" ? "正在授权…" : `确认热授权${selectedGrantRootIds.length > 0 ? `（${selectedGrantRootIds.length}）` : ""}`}</button></div>
+              </>}
+            </div>}
           </div>
           <div className="subsection divided">
             <div className="subsection-heading"><div><h3>用户级说明文件</h3><p>可选的单个本机说明文件，会先于项目 AGENTS.md 加载；留空不会读取 ~/.codex/AGENTS.md。保存后需重启后端。</p></div></div>

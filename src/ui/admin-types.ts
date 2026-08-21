@@ -181,3 +181,39 @@ export interface AdminDiagnosticsResponse {
     confirmationExpiresAt: string;
   };
 }
+
+export interface AdminGrantRootProject {
+  rootId: string;
+  label: string;
+  path: string;
+}
+
+export interface AdminGrantRootAuthorization {
+  grantRef: string;
+  oauthClientRef: string;
+  clientName: string;
+  createdAt: string;
+  lastUsedAt: string;
+  authorizationEpoch: number;
+  authorizedRootIds: string[];
+  unavailableRootCount: number;
+  wildcard: boolean;
+}
+
+export interface AdminGrantRootAuthorizationsResponse {
+  generatedAt: string;
+  projects: AdminGrantRootProject[];
+  grants: AdminGrantRootAuthorization[];
+}
+
+export interface AdminGrantRootExpansionResponse {
+  ok: true;
+  expansion: {
+    status: "expanded";
+    grantRef: string;
+    addedRootIds: string[];
+    authorizedRootIds: string[];
+    changed: boolean;
+    tokensPreserved: true;
+  };
+}

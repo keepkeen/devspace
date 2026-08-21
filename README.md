@@ -222,7 +222,16 @@ OpenAI 官方文档为准。
 | Project 与连续性 | `list_projects`, `project_control`, `save_progress` | 选择 Project、打开/恢复任务、加载根指令、保存进度 |
 | 读取与上下文 | `read_files`, `inspect`, `skills` | 读取文件、搜索/列目录、按需加载 Skill |
 | 修改与审阅 | `apply_patch`, `show_changes` | 应用版本保护补丁，查看 Git diff 或补丁记录 |
-| 命令与进程 | `exec_command`, `write_stdin`, `read_process_output` | 启动命令、交互/中断、读取活动或保留输出 |
+| 命令与进程 | `exec_command`, `write_stdin`, `read_process_output` | 启动命令、自动托管长期进程、交互/中断、读取活动或保留输出 |
+
+命令在初始等待结束后仍为 `running` 时，DevSpace 会自动保留受管 `sessionId`/`outputId`，并
+释放 Project 写串行锁；无需让模型预测任务时长，也不要在 shell 中自行拼接 `nohup`、`&`
+或 detach 包装。只有命令从启动到退出都必须独占 Project 时才传 `holdProjectLock:true`。
+自动后台化的进程可能与后续工具并发写文件，调用方仍需避免操作同一路径。同一 OAuth
+grant 下的新对话重新打开该 Project 时会收到 `activeProcesses`，可用 `sessionId` 继续轮询、
+输入或中断；不同 grant 不可见。
+`exec_command` 和按 `sessionId` 进行的活动进程轮询可选传 `yieldTimeMs`（250–30000），只控制
+本次调用等待输出的时长，不改变命令运行上限。
 
 `read_files` 和 `inspect` 都支持每批 1–8 项：服务端并发处理、保持输入顺序，并逐项返回
 成功或错误。批处理仍受单项和聚合输出预算约束，不等于一次性读取整个仓库。
@@ -305,7 +314,10 @@ node dist/cli.js audit health --json
 ```
 
 管理与内部控制服务只监听回环地址，绝不能通过隧道公开。当前只有 allowed roots 支持
-热更新；其他配置通常需要重启后端。
+热更新；本地管理页还可以把一个已位于全局 allowed roots 中的 Project 明确追加到某个
+活跃 ChatGPT OAuth 授权。这个 additive-only 操作会保留现有 access token、refresh token
+和 MCP session，并在下一次工具调用时生效；它不会扩展其他客户端，也不支持热撤权。
+其他配置通常需要重启后端。
 
 仓库提供一个面向已配置 macOS 用户 LaunchAgent 的
 [一次性部署助手](./docs/macos-launchd-deployment.md)，带锁、就绪验证和回滚。它不是首次

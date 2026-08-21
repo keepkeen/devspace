@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 const DIAGNOSTICS_DOMAIN = "devspace-internal-diagnostics-v1\0";
 const CONFIG_RELOAD_DOMAIN = "devspace-internal-config-reload-v1\0";
+const GRANT_ROOT_EXPANSION_DOMAIN = "devspace-internal-grant-root-expansion-v1\0";
 const REVOCATION_DOMAIN = "devspace-internal-revocation-v1\0";
 
 export function internalDiagnosticsToken(key: string | Uint8Array): string {
@@ -14,6 +15,10 @@ export function internalRevocationToken(key: string | Uint8Array): string {
 
 export function internalConfigReloadToken(key: string | Uint8Array): string {
   return internalToken(CONFIG_RELOAD_DOMAIN, key);
+}
+
+export function internalGrantRootExpansionToken(key: string | Uint8Array): string {
+  return internalToken(GRANT_ROOT_EXPANSION_DOMAIN, key);
 }
 
 export function validInternalDiagnosticsToken(key: string | Uint8Array, supplied: string | undefined): boolean {
@@ -33,6 +38,16 @@ export function validInternalRevocationToken(key: string | Uint8Array, supplied:
 export function validInternalConfigReloadToken(key: string | Uint8Array, supplied: string | undefined): boolean {
   if (!supplied) return false;
   const expected = Buffer.from(internalConfigReloadToken(key));
+  const actual = Buffer.from(supplied);
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+export function validInternalGrantRootExpansionToken(
+  key: string | Uint8Array,
+  supplied: string | undefined,
+): boolean {
+  if (!supplied) return false;
+  const expected = Buffer.from(internalGrantRootExpansionToken(key));
   const actual = Buffer.from(supplied);
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }

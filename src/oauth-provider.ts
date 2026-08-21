@@ -18,6 +18,7 @@ import {
   type OAuthDiagnosticSnapshot,
   type OAuthCleanupCounts,
   type OAuthGrantRecord,
+  type OAuthGrantRootExpansionResult,
   type OAuthRefreshTokenTombstone,
   type OAuthRevocationCounts,
   type OAuthAuthorizationTuple,
@@ -64,6 +65,7 @@ export type OAuthAuditEventName =
   | "oauth_authorization_rate_limited"
   | "oauth_token_issued"
   | "oauth_token_refreshed"
+  | "oauth_refresh_token_duplicate_rejected"
   | "oauth_refresh_token_replay_detected";
 
 export interface OAuthAuditEvent {
@@ -88,9 +90,20 @@ export interface OAuthRequestAuthorization {
   allowedRootIds: string[];
 }
 
+export interface OAuthGrantAdminRecord extends OAuthGrantRecord {
+  clientName: string;
+}
+
 const AUTH_EXTRA_GRANT_ID = "devspace/grant-id";
 const AUTH_EXTRA_PRINCIPAL_ID = "devspace/principal-id";
 const AUTH_EXTRA_AUTHORIZATION_EPOCH = "devspace/authorization-epoch";
+
+/**
+ * ChatGPT can overlap refresh requests while propagating a rotated token
+ * between connector workers. Reject the consumed token, but do not tear down
+ * the still-valid replacement grant during that bounded propagation window.
+ */
+export const REFRESH_TOKEN_REPLAY_GRACE_SECONDS = 15 * 60;
 
 const AUTHORIZATION_LIMIT_TTL_MS = 24 * 60 * 60_000;
 const OWNER_PASSWORD_VERIFY_CONCURRENCY = 3;
@@ -774,6 +787,23 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     return this.oauthStore.principalForClient(clientId);
   }
 
+  listActiveAuthorizationGrants(): OAuthGrantAdminRecord[] {
+    return this.oauthStore.listActiveAuthorizationGrants().map((grant) => ({
+      ...grant,
+      clientName: boundedClientName(
+        this.oauthStore.getClient(grant.clientId)?.client_name,
+        "ChatGPT",
+      ),
+    }));
+  }
+
+  expandAuthorizationGrantRoots(
+    grantId: string,
+    rootIds: readonly string[],
+  ): OAuthGrantRootExpansionResult | undefined {
+    return this.oauthStore.expandAuthorizationGrantRoots(grantId, rootIds);
+  }
+
   async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
     const hashed = hashToken(request.token);
     this.oauthStore.deleteAccessToken(hashed, client.client_id);
@@ -890,6 +920,17 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   private async handleRefreshTokenReplay(
     tombstone: OAuthRefreshTokenTombstone,
   ): Promise<never> {
+    const replayAgeSeconds = Math.floor(Date.now() / 1_000) - tombstone.consumedAt;
+    if (
+      replayAgeSeconds >= 0 &&
+      replayAgeSeconds <= REFRESH_TOKEN_REPLAY_GRACE_SECONDS
+    ) {
+      this.emitAudit("oauth_refresh_token_duplicate_rejected", tombstone.clientId, {
+        grantId: tombstone.grantId,
+        principalId: tombstone.principalId,
+      });
+      throw new InvalidGrantError("Refresh token was already rotated; use the latest refresh token");
+    }
     const revoked = this.oauthStore.revokeRefreshTokenFamilyOnReplay(tombstone);
     this.emitAudit("oauth_refresh_token_replay_detected", tombstone.clientId, {
       grantId: tombstone.grantId,
@@ -967,4 +1008,10 @@ function authorizationFormFields(
 
 function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("base64url");
+}
+
+function boundedClientName(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  const normalized = value.trim().slice(0, 80);
+  return normalized || fallback;
 }

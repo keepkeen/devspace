@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { createServer, type Server } from "node:http";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { startAdminServer, type RunningAdminServer } from "../../src/admin-server.js";
 
 interface Fixture {
@@ -95,6 +95,11 @@ test("hot-reloads allowed roots without offering save and restart", async ({ pag
   expect(JSON.parse(readFileSync(fixture.configPath, "utf8")).allowedRoots).toContain(
     realpathSync(fixture.hotAllowedRoot),
   );
+  await expect(
+    page.locator(".grant-roots-section").getByText(realpathSync(fixture.hotAllowedRoot), {
+      exact: true,
+    }),
+  ).toBeVisible();
 });
 
 test("keeps incomplete root cleanup visible after refresh", async ({ page }) => {
@@ -275,6 +280,30 @@ async function createFixture(): Promise<Fixture> {
         rootsReloadCount += 1;
         return { ok: true };
       },
+      grantRootAuthorizations: async () => {
+        const roots = JSON.parse(readFileSync(configPath, "utf8")).allowedRoots as string[];
+        const projects = roots.map((path, index) => ({
+          rootId: `root_${String(index + 1).padStart(43, "0")}`,
+          label: basename(path),
+          path,
+        }));
+        return {
+          generatedAt: new Date().toISOString(),
+          projects,
+          grants: [{
+            grantRef: "grant_123456789abc",
+            oauthClientRef: "oauth_123456789abc",
+            clientName: "ChatGPT",
+            createdAt: "2026-08-10T00:00:00.000Z",
+            lastUsedAt: "2026-08-11T00:00:00.000Z",
+            authorizationEpoch: 1,
+            authorizedRootIds: projects.slice(0, 1).map((project) => project.rootId),
+            unavailableRootCount: 0,
+            wildcard: false,
+          }],
+        };
+      },
+      expandGrantRootAuthorization: async () => ({ ok: true }),
       revokeAllClientsAndTokens: async () => ({ ok: true }),
     },
   });

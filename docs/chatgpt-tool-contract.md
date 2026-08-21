@@ -348,10 +348,12 @@ authority of the DevSpace OS user; there is no process sandbox or per-command
 network policy.
 
 All process fields use camelCase. `exec_command` accepts semantic command intent,
-working directory, environment, timeout, initial stdin, and TTY choice; output
-and wait budgets are server-owned. `read_process_output` performs read-only
-polling. `write_stdin` always requires an operation ID because it mutates the
-process.
+working directory, environment, timeout, initial stdin, TTY choice, and an
+optional `holdProjectLock:true` override. `yieldTimeMs` is an optional 250–30000
+ms initial wait for `exec_command` or a live `read_process_output(sessionId)`
+poll; it does not change the runtime limit. Output budgets remain server-owned.
+`read_process_output` performs read-only polling. `write_stdin` always requires
+an operation ID because it mutates the process.
 If `expectedRevision` conflicts before input is written, poll
 `read_process_output(sessionId)` for the current `inputRevision`, then retry the
 corrected interaction with the same `operationId`; the rejected preflight has
@@ -364,11 +366,20 @@ the terminal outcome and whether output was retained, partially lost, or
 unavailable without exposing raw session, event, output, execution, or Thread
 identifiers in the model checkpoint.
 
-For long work, prefer one fixed foreground Project runner in direct argv mode,
-then poll the returned session with `read_process_output` across turns. Let that
-runner own preflight, fan-out, PID/log verification, and completion instead
-of constructing repeated shell, background, detach, or renamed launcher
-wrappers merely to survive a host turn.
+DevSpace performs the normal gated launch and waits for the initial result. If
+the command is still running, it automatically retains the managed process and
+durable output handles, then releases Project write serialization. The result
+reports `background:true` and `projectLockReleased:true`; these are observed
+state, not model inputs. Use `holdProjectLock:true` only when the command must
+retain exclusive Project access until its process tree exits. Do not construct
+shell background, detach, or renamed launcher wrappers.
+
+Once serialization is released, the process and later Project mutations may
+write concurrently; `ifMatch` still protects DevSpace file mutations, but the
+caller must avoid conflicting command writes. A bootstrap for the same Project
+and connection principal includes compact `activeProcesses`, allowing another
+execution or chat under the same grant to poll or interact by `sessionId`.
+Active process discovery and takeover never cross connection principals.
 
 ## Change review
 

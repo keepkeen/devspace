@@ -57,6 +57,7 @@ import {
   errorFields,
   identifierHash,
   oauthClientRef,
+  oauthGrantRef,
   sessionIdPrefix,
   workspaceActivityRef,
 } from "./logger.js";
@@ -89,6 +90,7 @@ import {
 } from "./mcp-sessions.js";
 import {
   MAX_PROCESS_INPUT_BYTES,
+  ProcessSessionLimitError,
   ProcessSpawnError,
   ProcessSessionManager,
   UnknownProcessSessionError,
@@ -161,6 +163,7 @@ import {
   type StateDirectorySingletonLease,
 } from "./state-directory-singleton.js";
 import {
+  ALL_AUTHORIZED_ROOTS_ID,
   authorizationRootId,
   buildAuthorizationRoots,
   pathAllowedByAuthorizationRoots,
@@ -395,6 +398,17 @@ function publicToolError(error: unknown, toolName: string): PublicToolError | un
       text: "Stop polling; read the prior outputId if available, then verify effects before rerun.",
       safeToRetry: false,
       recovery: "verify_process_effects",
+    };
+  }
+  if (error instanceof ProcessSessionLimitError) {
+    return {
+      code: error.code,
+      text: error.message,
+      retryable: true,
+      safeToRetry: true,
+      recovery: "wait_for_process_slot",
+      phase: "not_started",
+      effectsKnown: true,
     };
   }
   if (error instanceof ProcessOutputNotFoundError) {
@@ -862,6 +876,7 @@ const RELEASABLE_MUTATION_PREFLIGHT_CODES = new Set([
   "handoff_revision_conflict",
   "project_task_revision_conflict",
   "process_revision_conflict",
+  "process_session_limit",
   "project_task_capacity",
   "review_confirmation_required",
   "invalid_review_token",
@@ -1126,6 +1141,50 @@ function recordToolInputSchema(
 }
 
 const MAX_REPORTED_INPUT_ISSUES = 4;
+
+export interface SafeToolInputValidationIssue {
+  code: string;
+  path: string;
+}
+
+export function safeToolInputValidationIssues(
+  error: z.ZodError,
+): SafeToolInputValidationIssue[] {
+  const result: SafeToolInputValidationIssue[] = [];
+  for (const issue of error.issues) {
+    if (result.length >= MAX_REPORTED_INPUT_ISSUES) break;
+    if (issue.code === "unrecognized_keys") {
+      const parent = safeValidationIssuePath(issue.path);
+      for (const key of issue.keys) {
+        if (result.length >= MAX_REPORTED_INPUT_ISSUES) break;
+        const field = safeValidationFieldName(key);
+        result.push({
+          code: issue.code,
+          path: parent === "(root)" ? field : `${parent}.${field}`,
+        });
+      }
+      continue;
+    }
+    result.push({
+      code: issue.code,
+      path: safeValidationIssuePath(issue.path),
+    });
+  }
+  return result;
+}
+
+function safeValidationIssuePath(path: readonly PropertyKey[]): string {
+  const first = path[0];
+  if (typeof first !== "string") return "(root)";
+  const root = safeValidationFieldName(first);
+  return path.length > 1 ? `${root}.*` : root;
+}
+
+function safeValidationFieldName(field: string): string {
+  return /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/u.test(field)
+    ? field
+    : "(invalid_field)";
+}
 
 export function toolInputValidationText(
   toolName: string,
@@ -1776,6 +1835,9 @@ interface ToolLogFields {
   commandMode?: ProcessCommandMode;
   commandLength?: number;
   stdinBytes?: number;
+  holdProjectLock?: boolean;
+  background?: boolean;
+  projectLockReleased?: boolean;
   success: boolean;
   durationMs: number;
   outcome?: "exited" | "signaled" | "timed_out" | "interrupted" | "spawn_failed";
@@ -2063,6 +2125,7 @@ function renderProjectContext(
   bootstrap?: {
     checkoutKind: "checkout" | "worktree";
     checkpoint?: ProjectCheckpointContext;
+    activeProcesses?: ReturnType<ProcessSessionManager["listBackground"]>;
   },
 ) {
   const {
@@ -2083,6 +2146,9 @@ function renderProjectContext(
             checkoutKind: bootstrap?.checkoutKind ?? "checkout",
           },
           ...(bootstrap?.checkpoint ? { checkpoint: bootstrap.checkpoint } : {}),
+          ...(bootstrap?.activeProcesses?.length
+            ? { activeProcesses: bootstrap.activeProcesses }
+            : {}),
           contextDelta: createProjectContextDelta(page.instructions, nextCursor),
           ...(
             instructionScan.reason
@@ -2160,6 +2226,8 @@ const MAX_PROCESS_OUTPUT_SCAN_BYTES = 1_000_000;
 const DEFAULT_PROCESS_OUTPUT_SEARCH_MATCHES = 20;
 const MAX_PROCESS_OUTPUT_SEARCH_MATCHES = 50;
 const MODEL_PROCESS_WAIT_MS = 1_000;
+const MIN_MODEL_PROCESS_WAIT_MS = 250;
+const MAX_MODEL_PROCESS_WAIT_MS = 30_000;
 
 interface StableWorkspaceFileRead {
   response: Awaited<ReturnType<typeof readFileTool>>;
@@ -2405,6 +2473,46 @@ function toolCallRequest(body: unknown): ToolCallRequest | undefined {
   };
 }
 
+export interface ToolInputCompatibilityNormalization {
+  tool: string;
+  fields: string[];
+}
+
+/**
+ * ChatGPT occasionally supplies host-side response/approval controls that are
+ * not part of DevSpace's compact public tool contract. Normalize only this
+ * known, execution-neutral set before strict validation; all other unknown
+ * fields remain rejected.
+ */
+export function normalizeChatGptToolCallInput(
+  body: unknown,
+): ToolInputCompatibilityNormalization | undefined {
+  const request = toolCallRequest(body);
+  if (!request) return undefined;
+  const fields: string[] = [];
+  const remove = (field: string): void => {
+    if (!Object.hasOwn(request.arguments, field)) return;
+    delete request.arguments[field];
+    fields.push(field);
+  };
+  if (request.name === toolNames.execCommand) {
+    remove("approvalReason");
+    remove("maxOutputTokens");
+  } else if (request.name === toolNames.readProcessOutput) {
+    if (Object.hasOwn(request.arguments, "yield-timeMs")) {
+      const hostYieldTimeMs = request.arguments["yield-timeMs"];
+      if (request.arguments.yieldTimeMs === undefined) {
+        request.arguments.yieldTimeMs = hostYieldTimeMs;
+      }
+      delete request.arguments["yield-timeMs"];
+      fields.push("yield-timeMs->yieldTimeMs");
+    }
+    remove("maxOutputTokens");
+    remove("tailBytes");
+  }
+  return fields.length > 0 ? { tool: request.name, fields } : undefined;
+}
+
 export function toolCallMeta(body: unknown): Record<string, unknown> | undefined {
   return toolCallRequest(body)?.meta;
 }
@@ -2567,6 +2675,15 @@ function requestLogFields(req: Request, config: ServerConfig): Record<string, un
         }
       : {}),
   };
+}
+
+export function responseContentLengthForLog(
+  value: number | string | string[] | undefined,
+): number | undefined {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  }
+  return typeof value === "string" ? contentLengthForLog(value) : undefined;
 }
 
 function logToolCall(config: ServerConfig, fields: ToolLogFields): void {
@@ -3460,11 +3577,15 @@ async function assertProjectAppAssets(): Promise<void> {
 export function processResult(snapshot: ProcessSnapshot): string {
   const status = snapshot.managedDaemon
     ? "Managed daemon running after the root process exited." +
-      (snapshot.rootLeaseDetached
-        ? " Project root serialization was explicitly released; daemon writes are no longer serialized by DevSpace."
-        : " Project root serialization remains held until the descendant tree exits or a confirmed detach is requested.")
+      (snapshot.background && snapshot.projectLockReleased
+        ? " Project root serialization was released for this background process."
+        : snapshot.rootLeaseDetached
+          ? " Project root serialization was explicitly released; daemon writes are no longer serialized by DevSpace."
+          : " Project root serialization remains held until the descendant tree exits or a confirmed detach is requested.")
     : snapshot.running
-      ? "Process running." +
+      ? (snapshot.background && snapshot.projectLockReleased
+          ? "Background process running; Project serialization released."
+          : "Process running.") +
         (snapshot.stdinClosed ? " Stdin is closed." : "")
     : snapshot.signal
       ? `Process exited (signal ${snapshot.signal}).`
@@ -3490,9 +3611,16 @@ export function processContentSummary(snapshot: ProcessSnapshot): string {
     return "Process failed to start.";
   }
   if (snapshot.managedDaemon) {
-    return "Managed daemon running.";
+    return snapshot.background && snapshot.projectLockReleased
+      ? "Managed background daemon running; Project serialization released."
+      : "Managed daemon running.";
   }
   if (snapshot.running) {
+    if (snapshot.background && snapshot.projectLockReleased) {
+      return snapshot.stdinClosed
+        ? "Background process running; Project serialization released; stdin closed."
+        : "Background process running; Project serialization released.";
+    }
     return snapshot.stdinClosed ? "Process running; stdin closed." : "Process running.";
   }
   if (snapshot.timedOut) {
@@ -3538,6 +3666,8 @@ export function processModelState(snapshot: ProcessSnapshot) {
     ...(snapshot.rootExited ? { rootExited: true as const } : {}),
     ...(snapshot.managedDaemon ? { managedDaemon: true as const } : {}),
     ...(snapshot.rootLeaseDetached ? { rootLeaseDetached: true as const } : {}),
+    ...(snapshot.background ? { background: true as const } : {}),
+    ...(snapshot.projectLockReleased ? { projectLockReleased: true as const } : {}),
     ...(snapshot.startFailure
       ? {
           commandExecuted: false as const,
@@ -3650,11 +3780,14 @@ function registerProcessInteractionTools(
       }
       const workspace = workspaces.getWorkspace(connectionPrincipalId, workspaceId);
       workspaces.assertWorkspaceWritable(workspace);
+      const actorId = projectThreadProfileId(projectExecutionAuthorizationFromContext());
       const execute = async () => {
         const processContext = processSessions.instructionContext(
           connectionPrincipalId,
           workspaceId,
           sessionId,
+          workspace.root,
+          actorId,
         );
         const submittedChars = `${interrupt === true ? "\u0003" : ""}${chars ?? ""}`;
         const interactionRequested =
@@ -3692,6 +3825,8 @@ function registerProcessInteractionTools(
         const snapshot = await processSessions.write({
           connectionPrincipalId: connectionPrincipalId,
           workspaceId,
+          actorId,
+          projectRoot: workspace.root,
           sessionId,
           chars: submittedChars,
           closeStdin,
@@ -3758,7 +3893,7 @@ function registerReadProcessOutputTool(
     {
       title: "Read process output",
       description: toolDescription({
-        use: "polling a live session or paging, tailing, and searching retained output.",
+        use: "polling a live session, optionally with yieldTimeMs, or paging, tailing, and searching retained output.",
         avoid: "sending process input.",
         requires: "a selected Project plus sessionId for a live poll, or outputId/cursor for retained output.",
         returns: "one process snapshot, or bounded output/matches with a signed continuation cursor.",
@@ -3766,6 +3901,8 @@ function registerReadProcessOutputTool(
       inputSchema: {
         ...privateProjectExecutionInputSchema,
         sessionId: z.number().int().positive().optional(),
+        yieldTimeMs: z.number().int().min(MIN_MODEL_PROCESS_WAIT_MS)
+          .max(MAX_MODEL_PROCESS_WAIT_MS).optional(),
         outputId: z.string().optional(),
         mode: z.enum(["page", "tail", "search", "errors"]).optional(),
         cursor: z.string().min(1).max(4_096).optional(),
@@ -3784,6 +3921,7 @@ function registerReadProcessOutputTool(
       workspaceId,
       workspaceGeneration,
       sessionId,
+      yieldTimeMs,
       outputId,
       mode,
       cursor,
@@ -3792,7 +3930,8 @@ function registerReadProcessOutputTool(
       ignoreCase,
     }) => {
       const startedAt = performance.now();
-      workspaces.getWorkspace(connectionPrincipalId, workspaceId);
+      const workspace = workspaces.getWorkspace(connectionPrincipalId, workspaceId);
+      const actorId = projectThreadProfileId(projectExecutionAuthorizationFromContext());
       if (sessionId !== undefined) {
         if (
           outputId !== undefined ||
@@ -3811,13 +3950,17 @@ function registerReadProcessOutputTool(
           connectionPrincipalId,
           workspaceId,
           sessionId,
+          workspace.root,
+          actorId,
         );
         const snapshot = await processSessions.write({
           connectionPrincipalId,
           workspaceId,
+          actorId,
+          projectRoot: workspace.root,
           sessionId,
           chars: "",
-          yieldTimeMs: MODEL_PROCESS_WAIT_MS,
+          yieldTimeMs: yieldTimeMs ?? MODEL_PROCESS_WAIT_MS,
         });
         logToolCall(config, {
           tool: toolNames.readProcessOutput,
@@ -3834,6 +3977,12 @@ function registerReadProcessOutputTool(
         };
       }
       const principalRef = currentCursorCallerRef(config.oauth.keys.cursor);
+      if (yieldTimeMs !== undefined) {
+        throw new PublicActionError(
+          "process_output_fields_invalid",
+          "yieldTimeMs is available only when polling a live sessionId.",
+        );
+      }
       if (cursor !== undefined && (
         outputId !== undefined || mode !== undefined || offset !== undefined ||
         query !== undefined || ignoreCase !== undefined
@@ -4059,6 +4208,9 @@ function registerProcessTools(
     workingDirectory: z.string().max(4_096).optional(),
     stdin: z.string().max(MAX_PROCESS_INPUT_BYTES).optional(),
     closeStdin: z.boolean().optional(),
+    holdProjectLock: z.literal(true).optional(),
+    yieldTimeMs: z.number().int().min(MIN_MODEL_PROCESS_WAIT_MS)
+      .max(MAX_MODEL_PROCESS_WAIT_MS).optional(),
     tty: z.boolean().optional(),
     environment: z.record(z.string(), z.string().max(65_536)).optional(),
     timeoutMs: z.number().int().positive().max(config.resources.maxCommandRuntimeMs).optional(),
@@ -4069,8 +4221,8 @@ function registerProcessTools(
     {
       title: "Execute command",
       description: toolDescription({
-        use: "running one foreground command; prefer program plus args and use shell=true only when shell syntax is required.",
-        avoid: "reusing an operationId for a different command or detached/background wrappers.",
+        use: "running a command; prefer program plus args and use shell=true only when shell syntax is required. A command still running after yieldTimeMs becomes managed background work and releases Project serialization automatically.",
+        avoid: "reusing an operationId for a different command, constructing detached/background wrappers, or setting holdProjectLock unless exclusive Project access is required until exit.",
         requires: "a selected Project, operationId, and either program plus args, or shell=true plus command.",
         returns: "compact process state and combined output.",
       }),
@@ -4090,6 +4242,8 @@ function registerProcessTools(
         workingDirectory?: string;
         stdin?: string;
         closeStdin?: boolean;
+        holdProjectLock?: true;
+        yieldTimeMs?: number;
         tty?: boolean;
         environment?: Record<string, string>;
         timeoutMs?: number;
@@ -4105,6 +4259,8 @@ function registerProcessTools(
         workingDirectory,
         stdin,
         closeStdin,
+        holdProjectLock,
+        yieldTimeMs,
         tty,
         environment,
         timeoutMs,
@@ -4161,9 +4317,8 @@ function registerProcessTools(
         }
         const activityExecution = requestContext.getStore()?.projectExecution;
         const activityThreadId = activityExecution?.threadId;
-        const activityProfileId = activityThreadId
-          ? projectThreadProfileId(projectExecutionAuthorizationFromContext())
-          : undefined;
+        const actorId = projectThreadProfileId(projectExecutionAuthorizationFromContext());
+        const activityProfileId = activityThreadId ? actorId : undefined;
         if (activityThreadId) {
           projectExecutionRuntime.continuity.appendEvent({
             threadId: activityThreadId,
@@ -4184,16 +4339,19 @@ function registerProcessTools(
           snapshot = await processSessions.start({
             connectionPrincipalId: connectionPrincipalId,
             workspaceId,
+            actorId,
+            projectRoot: workspace.root,
             command: processCommand,
             cwd,
             tty,
-            yieldTimeMs: MODEL_PROCESS_WAIT_MS,
+            yieldTimeMs: yieldTimeMs ?? MODEL_PROCESS_WAIT_MS,
             runtimeLimitMs: timeoutMs,
             instructionScopePaths,
             instructionInputMode: "opaque",
             environment,
             stdin,
             closeStdin,
+            holdProjectLock,
             retainWorkspaceRootLease,
             ...(activityThreadId
               ? {
@@ -4230,6 +4388,7 @@ function registerProcessTools(
               commandMode: direct ? "program" : "shell",
               commandLength: auditCommand.length,
               stdinBytes: stdin === undefined ? 0 : Buffer.byteLength(stdin, "utf8"),
+              ...(holdProjectLock ? { holdProjectLock: true } : {}),
               success: false,
               durationMs: Math.round(performance.now() - startedAt),
               outcome: "spawn_failed",
@@ -4247,7 +4406,10 @@ function registerProcessTools(
           command: auditCommand,
           commandLength: auditCommand.length,
           stdinBytes: stdin === undefined ? 0 : Buffer.byteLength(stdin, "utf8"),
+          ...(holdProjectLock ? { holdProjectLock: true } : {}),
           success: processCallSucceeded(snapshot),
+          ...(snapshot.background ? { background: true } : {}),
+          ...(snapshot.projectLockReleased ? { projectLockReleased: true } : {}),
           ...(snapshot.running
             ? {
                 commandMode: direct ? "program" as const : "shell" as const,
@@ -4277,6 +4439,8 @@ function registerProcessTools(
           workingDirectory,
           stdin,
           closeStdin,
+          holdProjectLock,
+          yieldTimeMs,
           tty,
           environment,
           timeoutMs,
@@ -4543,6 +4707,9 @@ function createMcpServer(
       undefined,
       config.oauth.keys.projectFingerprint,
     );
+    const activeProcesses = cursor === undefined
+      ? processSessions.listBackground(connectionPrincipalId, hostIdentity.actorId, workspace.root)
+      : [];
     let pageContentBudget = ROOT_INSTRUCTION_PAGE_CONTENT_BYTES;
     let rendered: ReturnType<typeof renderProjectContext>;
     let page: RootInstructionPage;
@@ -4574,6 +4741,9 @@ function createMcpServer(
           checkoutKind: hydratedThread.checkoutKind,
           ...(cursor === undefined
             ? { checkpoint: modelProjectCheckpoint(hydratedCheckpoint) }
+            : {}),
+          ...(cursor === undefined && activeProcesses.length > 0
+            ? { activeProcesses }
             : {}),
         },
       );
@@ -4989,6 +5159,8 @@ function createMcpServer(
           const interruptedSessionIds = processSessions.interruptWorkspace(
             connectionPrincipalId,
             workspace.id,
+            workspace.root,
+            hostIdentity.actorId,
           );
           projectExecutionRuntime.continuity.appendEvent({
             threadId: thread.threadId,
@@ -7439,6 +7611,7 @@ function createServerWithStateLease(
     const operation = rootsReloadTail.then(async () => {
       const nextRoots = managesRuntimeConfig ? loadConfig().allowedRoots : config.allowedRoots;
       const update = workspaces.applyAllowedRoots(nextRoots);
+      config.allowedRoots = [...nextRoots];
       const persistencePending = update.persistenceFailures > 0;
       for (const invalidated of update.invalidated) {
         pendingRootsCleanup.set(
@@ -7715,23 +7888,52 @@ function createServerWithStateLease(
   app.use((req, res, next) => {
     const requestId = randomUUID();
     const startedAt = performance.now();
+    let responseFinished = false;
+    let responseFailureLogged = false;
     res.locals.requestId = requestId;
 
-    res.on("finish", () => {
+    const shouldLogRequest = (): boolean => {
       const path = requestPath(req);
-      if (!config.logging.requests) return;
-      if (!config.logging.assets && path.startsWith("/mcp-app-assets")) return;
+      return config.logging.requests && (config.logging.assets || !path.startsWith("/mcp-app-assets"));
+    };
+    const responseLogFields = (): Record<string, unknown> => ({
+      requestId,
+      method: req.method,
+      path: requestPath(req),
+      status: res.statusCode,
+      durationMs: Math.round(performance.now() - startedAt),
+      responseContentLength: responseContentLengthForLog(res.getHeader("content-length")),
+      oauthClientRef: res.locals.oauthClientRef as string | undefined,
+      connectionRef: res.locals.connectionRef as string | undefined,
+      workspaceActivityRef: (res.locals.correlation as RequestCorrelationState | undefined)?.workspaceActivityRef,
+      ...requestLogFields(req, config),
+    });
 
-      logEvent(config.logging, "info", "http_request", {
-        requestId,
-        method: req.method,
-        path,
-        status: res.statusCode,
-        durationMs: Math.round(performance.now() - startedAt),
-        oauthClientRef: res.locals.oauthClientRef as string | undefined,
-        connectionRef: res.locals.connectionRef as string | undefined,
-        workspaceActivityRef: (res.locals.correlation as RequestCorrelationState | undefined)?.workspaceActivityRef,
-        ...requestLogFields(req, config),
+    res.on("finish", () => {
+      responseFinished = true;
+      if (!shouldLogRequest()) return;
+
+      logEvent(config.logging, "info", "http_request", responseLogFields());
+    });
+
+    res.on("close", () => {
+      if (responseFinished || res.writableFinished || responseFailureLogged || !shouldLogRequest()) return;
+      responseFailureLogged = true;
+      logEvent(config.logging, "warn", "http_response_aborted", {
+        ...responseLogFields(),
+        headersSent: res.headersSent,
+        requestAborted: req.aborted,
+      });
+    });
+
+    res.on("error", (error: Error) => {
+      if (responseFailureLogged || !shouldLogRequest()) return;
+      responseFailureLogged = true;
+      logEvent(config.logging, "warn", "http_response_error", {
+        ...responseLogFields(),
+        headersSent: res.headersSent,
+        requestAborted: req.aborted,
+        ...errorFields(error),
       });
     });
 
@@ -7874,6 +8076,79 @@ function createServerWithStateLease(
       ) ?? "unknown"}`,
       ...auditEvents.health(),
     }),
+    grantRootAuthorizations: () => {
+      const projects = buildAuthorizationRoots(
+        config.allowedRoots,
+        config.oauth.keys.authorizationRoot,
+      );
+      const availableRootIds = new Set(projects.map((project) => project.id));
+      return {
+        generatedAt: new Date().toISOString(),
+        projects: projects.map((project) => ({
+          rootId: project.id,
+          label: project.label,
+          path: project.path,
+        })),
+        grants: oauthProvider.listActiveAuthorizationGrants().map((grant) => {
+          const wildcard = grant.allowedRootIds.includes(ALL_AUTHORIZED_ROOTS_ID);
+          return {
+            grantRef: oauthGrantRef(grant.grantId, auditReferenceKey)!,
+            oauthClientRef: oauthClientRef(grant.clientId, auditReferenceKey)!,
+            clientName: grant.clientName,
+            createdAt: grant.createdAt,
+            lastUsedAt: grant.lastUsedAt,
+            authorizationEpoch: grant.authorizationEpoch,
+            authorizedRootIds: wildcard
+              ? projects.map((project) => project.id)
+              : grant.allowedRootIds.filter((rootId) => availableRootIds.has(rootId)),
+            unavailableRootCount: wildcard
+              ? 0
+              : grant.allowedRootIds.filter((rootId) => !availableRootIds.has(rootId)).length,
+            wildcard,
+          };
+        }),
+      };
+    },
+    expandGrantRootAuthorization: ({ grantRef, rootIds }) => {
+      const projects = buildAuthorizationRoots(
+        config.allowedRoots,
+        config.oauth.keys.authorizationRoot,
+      );
+      const availableRootIds = new Set(projects.map((project) => project.id));
+      const invalidRootIds = rootIds.filter((rootId) => !availableRootIds.has(rootId));
+      if (invalidRootIds.length > 0) {
+        return { status: "invalid_roots", invalidRootIds };
+      }
+      const matchingGrants = oauthProvider.listActiveAuthorizationGrants().filter(
+        (grant) => oauthGrantRef(grant.grantId, auditReferenceKey) === grantRef,
+      );
+      if (matchingGrants.length !== 1) return { status: "grant_not_found" };
+      const selectedGrant = matchingGrants[0]!;
+      const expansion = oauthProvider.expandAuthorizationGrantRoots(
+        selectedGrant.grantId,
+        rootIds,
+      );
+      if (!expansion) return { status: "grant_not_found" };
+      const wildcard = expansion.grant.allowedRootIds.includes(ALL_AUTHORIZED_ROOTS_ID);
+      const authorizedRootIds = wildcard
+        ? projects.map((project) => project.id)
+        : expansion.grant.allowedRootIds.filter((rootId) => availableRootIds.has(rootId));
+      logEvent(config.logging, "info", "oauth_grant_roots_expanded", {
+        oauthClientRef: oauthClientRef(selectedGrant.clientId, auditReferenceKey),
+        operationRef: grantRef,
+        added: expansion.addedRootIds.length,
+        changed: expansion.changed,
+        tokensPreserved: expansion.tokensPreserved,
+      });
+      return {
+        status: "expanded",
+        grantRef,
+        addedRootIds: expansion.addedRootIds,
+        authorizedRootIds,
+        changed: expansion.changed,
+        tokensPreserved: expansion.tokensPreserved,
+      };
+    },
     reloadAllowedRoots,
     beforeGlobalRevocation: async () => {
       activeGlobalRevocations += 1;
@@ -8270,6 +8545,14 @@ function createServerWithStateLease(
         return;
       }
 
+      const compatibilityNormalization = normalizeChatGptToolCallInput(req.body);
+      if (compatibilityNormalization) {
+        logEvent(config.logging, "info", "tool_input_compat_normalized", {
+          requestId,
+          tool: compatibilityNormalization.tool,
+          fields: compatibilityNormalization.fields,
+        });
+      }
       const toolCall = toolCallRequest(req.body);
       const requestServer = transport ? mcpServersByTransport.get(transport) : undefined;
       const enabledTools = requestServer
@@ -8341,6 +8624,7 @@ function createServerWithStateLease(
           requestId,
           tool: toolCall.name,
           issues: parsed.error.issues.length,
+          validationIssues: safeToolInputValidationIssues(parsed.error),
         });
         sendCallToolErrorResult(
           res,

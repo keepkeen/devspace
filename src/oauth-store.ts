@@ -124,6 +124,13 @@ export interface OAuthGrantRecord {
   revokedAt?: string;
 }
 
+export interface OAuthGrantRootExpansionResult {
+  grant: OAuthGrantRecord;
+  addedRootIds: string[];
+  changed: boolean;
+  tokensPreserved: true;
+}
+
 export interface OAuthAuthorizationTuple {
   principalId: string;
   grantId: string;
@@ -459,6 +466,96 @@ export class SqliteOAuthStore {
         and principal.revoked_at is null
     `).get(grantId) as OAuthGrantRow | undefined;
     return row ? rowToOAuthGrantRecord(row) : undefined;
+  }
+
+  listActiveAuthorizationGrants(): OAuthGrantRecord[] {
+    const rows = this.database.sqlite.prepare(`
+      select
+        grant.grant_id as grantId,
+        grant.client_id as clientId,
+        grant.principal_id as principalId,
+        grant.granted_scopes_json as grantedScopesJson,
+        grant.allowed_root_ids_json as allowedRootIdsJson,
+        grant.authorization_epoch as authorizationEpoch,
+        grant.absolute_expires_at as absoluteExpiresAt,
+        grant.created_at as createdAt,
+        grant.last_used_at as lastUsedAt,
+        grant.revoked_at as revokedAt
+      from oauth_grants as grant
+      inner join oauth_clients as client
+        on client.client_id = grant.client_id
+      inner join connection_principals as principal
+        on principal.principal_id = grant.principal_id
+      where grant.revoked_at is null
+        and (grant.absolute_expires_at is null or grant.absolute_expires_at > cast(strftime('%s','now') as integer))
+        and principal.revoked_at is null
+      order by grant.last_used_at desc, grant.created_at desc, grant.grant_id
+    `).all() as OAuthGrantRow[];
+    return rows.map(rowToOAuthGrantRecord);
+  }
+
+  expandAuthorizationGrantRoots(
+    grantId: string,
+    rootIds: readonly string[],
+  ): OAuthGrantRootExpansionResult | undefined {
+    const requestedRootIds = normalizeAuthorizedRootIds([...rootIds]);
+    if (requestedRootIds.includes(ALL_AUTHORIZED_ROOTS_ID)) {
+      throw new InvalidRequestError("Wildcard root authorization cannot be added through hot expansion");
+    }
+    const expand = this.database.sqlite.transaction(() => {
+      const grant = this.getAuthorizationGrant(grantId);
+      if (!grant) return undefined;
+      if (grant.allowedRootIds.includes(ALL_AUTHORIZED_ROOTS_ID)) {
+        return {
+          grant,
+          addedRootIds: [],
+          changed: false,
+          tokensPreserved: true as const,
+        };
+      }
+      const existingRootIds = new Set(grant.allowedRootIds);
+      const addedRootIds = requestedRootIds.filter((rootId) => !existingRootIds.has(rootId));
+      if (addedRootIds.length === 0) {
+        return {
+          grant,
+          addedRootIds,
+          changed: false,
+          tokensPreserved: true as const,
+        };
+      }
+      const allowedRootIds = normalizeAuthorizedRootIds([
+        ...grant.allowedRootIds,
+        ...addedRootIds,
+      ]);
+      const updated = this.database.sqlite.prepare(`
+        update oauth_grants
+        set allowed_root_ids_json = @allowedRootIdsJson
+        where grant_id = @grantId
+          and client_id = @clientId
+          and principal_id = @principalId
+          and authorization_epoch = @authorizationEpoch
+          and allowed_root_ids_json = @previousAllowedRootIdsJson
+          and revoked_at is null
+          and (absolute_expires_at is null or absolute_expires_at > cast(strftime('%s','now') as integer))
+      `).run({
+        grantId: grant.grantId,
+        clientId: grant.clientId,
+        principalId: grant.principalId,
+        authorizationEpoch: grant.authorizationEpoch,
+        previousAllowedRootIdsJson: JSON.stringify(grant.allowedRootIds),
+        allowedRootIdsJson: JSON.stringify(allowedRootIds),
+      });
+      if (updated.changes !== 1) {
+        throw new Error("OAuth grant changed while expanding its authorized roots");
+      }
+      return {
+        grant: { ...grant, allowedRootIds },
+        addedRootIds,
+        changed: true,
+        tokensPreserved: true as const,
+      };
+    });
+    return expand.immediate();
   }
 
   validateAndTouchAuthorizationGrant(input: {

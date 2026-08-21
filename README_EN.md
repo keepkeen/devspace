@@ -251,7 +251,21 @@ With all three scopes enabled and granted, the model can see these 11 tools:
 | Project and continuity | `list_projects`, `project_control`, `save_progress` | Select a Project, open/resume work, hydrate root instructions, save progress |
 | Reading and context | `read_files`, `inspect`, `skills` | Read files, search/list directories, load Skills on demand |
 | Editing and review | `apply_patch`, `show_changes` | Apply version-protected patches, inspect Git diff or patch history |
-| Commands and processes | `exec_command`, `write_stdin`, `read_process_output` | Start commands, interact/interrupt, read active or retained output |
+| Commands and processes | `exec_command`, `write_stdin`, `read_process_output` | Start commands, automatically manage long-running processes, interact/interrupt, read active or retained output |
+
+When a command is still `running` after the initial wait, DevSpace automatically
+keeps its managed `sessionId`/`outputId` and releases Project write
+serialization. The model does not need to predict command duration, and it
+should not construct `nohup`, `&`, or detached shell wrappers. Use
+`holdProjectLock:true` only when a command must retain exclusive Project access
+until it exits. An automatically backgrounded process can write concurrently
+with later tools, so callers must still avoid conflicting paths. A later chat
+under the same OAuth grant receives `activeProcesses` when it opens the Project
+and can poll, interact with, or interrupt the process by `sessionId`; another
+grant cannot see it.
+`exec_command` and live `sessionId` polling optionally accept `yieldTimeMs`
+(250–30000). It controls only how long that call waits for output and does not
+change the command runtime limit.
 
 Both `read_files` and `inspect` accept batches of 1–8 items. The server handles
 them concurrently, preserves input order, and reports success or failure per
@@ -351,8 +365,12 @@ node dist/cli.js audit health --json
 ```
 
 Administration and internal control services bind to loopback and must never be
-exposed through the tunnel. Only allowed roots currently support hot reload;
-other configuration changes usually require a backend restart.
+exposed through the tunnel. Allowed roots support hot reload. The local admin
+panel can also explicitly add a Project already inside the global allowed roots
+to one active ChatGPT OAuth grant. This additive-only action preserves the
+existing access token, refresh token, and MCP session and takes effect on the
+next tool call; it does not expand other clients and cannot hot-remove access.
+Other configuration changes usually require a backend restart.
 
 The repository includes a
 [one-shot deployment helper](./docs/macos-launchd-deployment.md) for an already

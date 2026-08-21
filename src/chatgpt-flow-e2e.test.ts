@@ -400,6 +400,34 @@ try {
   });
   assertSucceeded(readAfterReconnect);
 
+  const backgroundCommand = await reconnected.callTool({
+    name: "exec_command",
+    arguments: {
+      operationId: "chatgpt-flow-background-command",
+      program: process.execPath,
+      args: ["-e", "console.log('background-ready'); setInterval(() => {}, 1000)"],
+      timeoutMs: 10_000,
+    },
+    _meta: mainMeta,
+  });
+  assertSucceeded(backgroundCommand);
+  const backgroundState = backgroundCommand.structuredContent as {
+    status?: unknown;
+    sessionId?: unknown;
+    outputId?: unknown;
+    background?: unknown;
+    projectLockReleased?: unknown;
+  } | undefined;
+  assert.equal(backgroundState?.status, "running");
+  assert.equal(typeof backgroundState?.sessionId, "number");
+  assert.equal(typeof backgroundState?.outputId, "string");
+  assert.equal(backgroundState?.background, true);
+  assert.equal(backgroundState?.projectLockReleased, true);
+  const backgroundToolCall = queryAudit({ event: "tool_call", tool: "exec_command" })[0];
+  assert.equal(backgroundToolCall?.details.background, true);
+  assert.equal(backgroundToolCall?.details.projectLockReleased, true);
+  assert.equal(backgroundToolCall?.details.holdProjectLock, undefined);
+
   const newConversation = await connect(active.origin, "parallel-execution");
   const unboundNewConversation = await newConversation.callTool({
     name: "read_files",
@@ -417,6 +445,13 @@ try {
     _meta: parallelMeta,
   });
   assertSucceeded(secondSelection);
+  const visibleBackground = (secondSelection.structuredContent as {
+    activeProcesses?: Array<Record<string, unknown>>;
+  } | undefined)?.activeProcesses ?? [];
+  assert.equal(visibleBackground.length, 1);
+  assert.equal(visibleBackground[0]?.sessionId, backgroundState?.sessionId);
+  assert.equal(visibleBackground[0]?.background, true);
+  assert.equal(visibleBackground[0]?.projectLockReleased, true);
   assert.doesNotMatch(JSON.stringify(secondSelection.structuredContent), /executionRef/u);
   assertErrorCode(await newConversation.callTool({
     name: "read_files",
@@ -434,6 +469,43 @@ try {
     _meta: parallelMeta,
   });
   assertSucceeded(sharedRead);
+
+  const commandAlongsideBackground = await newConversation.callTool({
+    name: "exec_command",
+    arguments: {
+      operationId: "chatgpt-flow-command-alongside-background",
+      program: process.execPath,
+      args: ["-e", "console.log('parallel-command-ok')"],
+    },
+    _meta: parallelMeta,
+  });
+  assertSucceeded(commandAlongsideBackground);
+  assert.match(JSON.stringify(commandAlongsideBackground.structuredContent), /parallel-command-ok/u);
+  const recoveredBackground = await newConversation.callTool({
+    name: "read_process_output",
+    arguments: { sessionId: backgroundState?.sessionId },
+    _meta: parallelMeta,
+  });
+  assertSucceeded(recoveredBackground);
+  assert.equal(
+    (recoveredBackground.structuredContent as { background?: unknown } | undefined)?.background,
+    true,
+  );
+  assert.equal(
+    (recoveredBackground.structuredContent as { outputId?: unknown } | undefined)?.outputId,
+    undefined,
+    "a recovered live session must not expose an outputId scoped to its original execution",
+  );
+  const interruptedBackground = await newConversation.callTool({
+    name: "write_stdin",
+    arguments: {
+      operationId: "chatgpt-flow-interrupt-background",
+      sessionId: backgroundState?.sessionId,
+      interrupt: true,
+    },
+    _meta: parallelMeta,
+  });
+  assertSucceeded(interruptedBackground);
 
   const applied = await reconnected.callTool({
     name: "apply_patch",

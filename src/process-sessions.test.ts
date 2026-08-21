@@ -7,6 +7,7 @@ import {
   MAX_PROCESS_INPUT_BYTES,
   nextTreeExitPollMs,
   processLauncherEnvironment,
+  ProcessSessionLimitError,
   ProcessSessionManager,
 } from "./process-sessions.js";
 import { ProcessOutputStore } from "./process-output-store.js";
@@ -697,7 +698,10 @@ try {
       command: `${node} -e "setInterval(() => {}, 1000)"`,
       yieldTimeMs: 5,
     }),
-    /limit reached for this Project/,
+    (error: unknown) =>
+      error instanceof ProcessSessionLimitError &&
+      error.scope === "workspace" &&
+      error.limit === 1,
   );
   await assert.rejects(
     quotaManager.write({
@@ -725,7 +729,10 @@ try {
       command: `${node} -e "setInterval(() => {}, 1000)"`,
       yieldTimeMs: 5,
     }),
-    /Process session limit reached/,
+    (error: unknown) =>
+      error instanceof ProcessSessionLimitError &&
+      error.scope === "global" &&
+      error.limit === 2,
   );
 } finally {
   await quotaManager.shutdown();
@@ -747,16 +754,14 @@ try {
   await waitForCondition(
     () => completedQuotaManager.usageSnapshot().running === 0,
   );
-  await assert.rejects(
-    completedQuotaManager.start({
-      connectionPrincipalId,
-      workspaceId: "completed-quota",
-      cwd: process.cwd(),
-      command: `${node} -e "console.log('must-not-start')"`,
-      yieldTimeMs: 1_000,
-    }),
-    /Process session limit reached/,
-  );
+  const whileResultIsRetained = await completedQuotaManager.start({
+    connectionPrincipalId,
+    workspaceId: "completed-quota",
+    cwd: process.cwd(),
+    command: `${node} -e "console.log('starts-while-result-is-retained')"`,
+    yieldTimeMs: 1_000,
+  });
+  assert.match(whileResultIsRetained.output, /starts-while-result-is-retained/);
   const retainedResult = await completedQuotaManager.write({
     connectionPrincipalId,
     workspaceId: "completed-quota",
@@ -1423,6 +1428,112 @@ try {
     () => { rejectedRelease += 1; },
   ), false);
   assert.equal(rejectedRelease, 1, "an unowned or completed session must release immediately");
+
+  let backgroundLeaseReleases = 0;
+  const backgroundLeaseRelease = () => { backgroundLeaseReleases += 1; };
+  const backgroundLease = backgroundLeaseRelease as WorkspaceRootLease;
+  backgroundLease.release = backgroundLeaseRelease;
+  backgroundLease.heartbeat = async () => undefined;
+  backgroundLease.attachProcess = async () => undefined;
+  const background = await leaseManager.start({
+    connectionPrincipalId,
+    workspaceId: "background-execution-a",
+    actorId: "actor-a",
+    projectRoot: process.cwd(),
+    cwd: process.cwd(),
+    command: { program: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] },
+    yieldTimeMs: 25,
+    retainWorkspaceRootLease: () => backgroundLease,
+  });
+  assert.equal(background.running, true);
+  assert.equal(background.background, true);
+  assert.equal(background.projectLockReleased, true);
+  assert.equal(backgroundLeaseReleases, 1, "a command still running after its initial yield must release Project serialization automatically");
+  assert.ok(background.sessionId);
+  const backgroundProcesses = leaseManager.listBackground(connectionPrincipalId, "actor-a", process.cwd());
+  assert.equal(backgroundProcesses.length, 1);
+  assert.deepEqual(backgroundProcesses[0], {
+    sessionId: background.sessionId,
+    status: "running",
+    background: true,
+    projectLockReleased: true,
+    workingDirectory: ".",
+    wallTimeMs: backgroundProcesses[0]!.wallTimeMs,
+    stdinClosed: false,
+  });
+  assert.equal(
+    leaseManager.instructionContext(
+      connectionPrincipalId,
+      "background-execution-b",
+      background.sessionId!,
+      process.cwd(),
+      "actor-a",
+    ).inputRevision,
+    0,
+    "a later execution for the same principal and Project can recover the live background session",
+  );
+  assert.throws(
+    () => leaseManager.instructionContext(
+      connectionPrincipalId,
+      "background-execution-b",
+      background.sessionId!,
+      `${process.cwd()}-other`,
+      "actor-a",
+    ),
+    /no longer available/u,
+  );
+  assert.throws(
+    () => leaseManager.instructionContext(
+      connectionPrincipalId,
+      "background-execution-b",
+      background.sessionId!,
+      process.cwd(),
+      "actor-b",
+    ),
+    /no longer available/u,
+  );
+  const stoppedBackground = await leaseManager.write({
+    connectionPrincipalId,
+    workspaceId: "background-execution-b",
+    actorId: "actor-a",
+    projectRoot: process.cwd(),
+    sessionId: background.sessionId!,
+    chars: "\u0003",
+    yieldTimeMs: 2_000,
+  });
+  assert.equal(stoppedBackground.running, false);
+  assert.equal(backgroundLeaseReleases, 1, "background exit must not double-release Project serialization");
+  assert.deepEqual(leaseManager.listBackground(connectionPrincipalId, "actor-a", process.cwd()), []);
+
+  let exclusiveLeaseReleases = 0;
+  const exclusiveLeaseRelease = () => { exclusiveLeaseReleases += 1; };
+  const exclusiveLease = exclusiveLeaseRelease as WorkspaceRootLease;
+  exclusiveLease.release = exclusiveLeaseRelease;
+  exclusiveLease.heartbeat = async () => undefined;
+  exclusiveLease.attachProcess = async () => undefined;
+  const exclusive = await leaseManager.start({
+    connectionPrincipalId,
+    workspaceId: "exclusive-process",
+    actorId: "actor-a",
+    projectRoot: process.cwd(),
+    cwd: process.cwd(),
+    command: { program: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] },
+    holdProjectLock: true,
+    yieldTimeMs: 25,
+    retainWorkspaceRootLease: () => exclusiveLease,
+  });
+  assert.equal(exclusive.running, true);
+  assert.equal(exclusive.background, false);
+  assert.equal(exclusive.projectLockReleased, false);
+  assert.equal(exclusiveLeaseReleases, 0, "holdProjectLock must retain serialization while the process runs");
+  leaseManager.terminate(connectionPrincipalId, "exclusive-process", exclusive.sessionId!);
+  await leaseManager.write({
+    connectionPrincipalId,
+    workspaceId: "exclusive-process",
+    sessionId: exclusive.sessionId!,
+    yieldTimeMs: 2_000,
+  });
+  assert.equal(exclusiveLeaseReleases, 1, "exclusive serialization must release after process exit");
 
   assert.deepEqual(
     [25, 100, 500, 2_000, 2_000].map(nextTreeExitPollMs),

@@ -337,8 +337,8 @@ export function saveAdminConfig(
     nextConfig.projectDocFallbackFilenames = config.projectDocFallbackFilenames;
   }
   if (!overridePaths.includes("widgets")) nextConfig.widgets = config.widgets;
-  const persistedMaxProcessSessions = resources.maxProcessSessions ?? 32;
-  const persistedPerWorkspace = resources.maxProcessSessionsPerWorkspace ?? 8;
+  const persistedMaxProcessSessions = resources.maxProcessSessions ?? 64;
+  const persistedPerWorkspace = resources.maxProcessSessionsPerWorkspace ?? 64;
   const persistedProcessOutputFileBytes = resources.maxProcessOutputFileBytes ?? 64 * 1024 * 1024;
   const persistedProcessOutputStorageBytes = resources.maxProcessOutputStorageBytes ?? 1024 * 1024 * 1024;
   if (persistedPerWorkspace > persistedMaxProcessSessions) {
