@@ -9,6 +9,7 @@ import {
   startAdminServer,
 } from "./admin-server.js";
 import { deriveInternalAdminToken, redactDiagnosticValue } from "./admin-backend.js";
+import { DEVSPACE_VERSION } from "./version.js";
 
 assert.equal(deriveInternalAdminToken("owner-test").length, 43);
 assert.deepEqual(redactDiagnosticValue({ pid: 42, accessToken: "secret", ok: true }), {
@@ -326,7 +327,7 @@ try {
   assert.equal(status.status, 200);
   const statusBody = JSON.parse(status.body);
   assert.equal(statusBody.admin.ready, true);
-  assert.equal(statusBody.admin.version, "2.0.1");
+  assert.equal(statusBody.admin.version, DEVSPACE_VERSION);
   assert.equal(typeof statusBody.admin.startedAt, "string");
   assert.equal(statusBody.mcp.ready, true);
   assert.equal(statusBody.mcp.status, 200);

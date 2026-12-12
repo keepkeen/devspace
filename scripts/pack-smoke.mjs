@@ -106,15 +106,15 @@ function assertInstalledDependencyTree(installRoot) {
     }
   }
   const bundledPackages = installedPackageVersions(join(packageRoot, "node_modules"));
-  const mcpVersions = bundledPackages.get("@modelcontextprotocol/sdk") ?? [];
-  const honoVersions = bundledPackages.get("@hono/node-server") ?? [];
-  if (!mcpVersions.includes("1.29.0")) {
-    throw new Error(`Packed dependency tree is missing @modelcontextprotocol/sdk 1.29.0.`);
-  }
-  if (!honoVersions.includes("2.0.11") || honoVersions.some((version) => version.startsWith("1."))) {
-    throw new Error(
-      `Packed MCP SDK contains unexpected @hono/node-server version(s): ${honoVersions.join(", ") || "none"}.`,
-    );
+  const lock = JSON.parse(readFileSync(join(projectRoot, "package-lock.json"), "utf8"));
+  for (const name of ["@modelcontextprotocol/sdk", "@hono/node-server"]) {
+    const expected = lock.packages[`node_modules/${name}`]?.version;
+    const versions = bundledPackages.get(name) ?? [];
+    if (!expected || !versions.length || versions.some((version) => version !== expected)) {
+      throw new Error(
+        `Packed ${name} must match the lockfile (${expected}); found ${versions.join(", ") || "none"}.`,
+      );
+    }
   }
   for (const unwanted of [
     "@anthropic-ai/claude-agent-sdk",

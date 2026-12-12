@@ -53,6 +53,7 @@ export interface ProjectListCard {
   tool: "list_projects";
   projects: ProjectCardEntry[];
   truncated: boolean;
+  nextAfterProjectRef?: string;
   taskTrust: "untrusted";
 }
 
@@ -90,6 +91,7 @@ const MIN_THREAD_REF_LENGTH = 16;
 const MAX_THREAD_TITLE_LENGTH = 512;
 
 export function toolResultCard(result: CallToolResult): ProjectAppCard | undefined {
+  if (result.isError) return undefined;
   const meta = objectRecord(result._meta);
   if (meta?.tool === "list_projects") return projectListCard(result);
   if (meta?.tool !== "show_changes") return undefined;
@@ -290,10 +292,18 @@ function projectListCard(result: CallToolResult): ProjectListCard | undefined {
     });
   }
 
+  const next = structured.nextAfterProjectRef;
+  if (next !== undefined && (
+    !structured.truncated ||
+    typeof next !== "string" ||
+    next !== projects.at(-1)?.projectRef ||
+    projects.some((project) => project.tasks !== undefined)
+  )) return undefined;
   return {
     tool: "list_projects",
     projects,
     truncated: structured.truncated,
+    ...(next === undefined ? {} : { nextAfterProjectRef: next }),
     taskTrust: "untrusted",
   };
 }

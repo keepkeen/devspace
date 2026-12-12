@@ -3,15 +3,15 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  root: resolve(__dirname, "src/ui"),
+  root: resolve(import.meta.dirname, "src/ui"),
   plugins: [react()],
   base: "./",
   build: {
-    outDir: resolve(__dirname, "dist/ui"),
+    outDir: resolve(import.meta.dirname, "dist/ui"),
     emptyOutDir: true,
     manifest: true,
-    rollupOptions: {
-      input: resolve(__dirname, "src/ui/project-app.html"),
+    rolldownOptions: {
+      input: resolve(import.meta.dirname, "src/ui/project-app.html"),
       output: {
         entryFileNames: "assets/[name]-[hash].js",
         chunkFileNames: "assets/[name]-[hash].js",

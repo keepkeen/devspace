@@ -324,7 +324,8 @@ function testStatusLookupAndGenerationSnapshot(stateDir: string): void {
       expiresAt: "1970-01-01T00:00:07.000Z",
       resultAvailable: false,
     });
-    assert.deepEqual(store.reserve(key, "hash", 8), { status: "conflict" });
+    assert.deepEqual(store.reserve(key, "hash", 8), { status: "previous_generation" });
+    assert.deepEqual(store.reserve(key, "new-generation-hash", 8), { status: "previous_generation" });
   } finally {
     store.close();
   }

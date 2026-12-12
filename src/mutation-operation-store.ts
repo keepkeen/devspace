@@ -57,6 +57,7 @@ export type MutationOperationReservation =
   | { status: "new" }
   | { status: "replay"; result: unknown }
   | { status: "conflict" }
+  | { status: "previous_generation" }
   | { status: "stale_generation"; currentGeneration: number }
   | { status: "outcome_unknown" }
   | { status: "verified_not_started" }
@@ -242,15 +243,17 @@ export class MutationOperationStore {
 
       const row = this.getRow(normalizedKey);
       if (row && !rowMatchesKey(row, normalizedKey)) return { status: "conflict" };
-      if (row && row.request_hash !== normalizedHash) return { status: "conflict" };
 
       if (row) {
+        // Generation is part of the request hash. Distinguish a lost-response
+        // retry after a refresh from an unrelated reuse of the operation ID.
         if (
           expectedGeneration !== undefined &&
           row.workspace_generation !== expectedGeneration
         ) {
-          return { status: "conflict" };
+          return { status: "previous_generation" };
         }
+        if (row.request_hash !== normalizedHash) return { status: "conflict" };
         if (
           row.state === "outcome_unknown" ||
           row.state === "acknowledged_unknown" ||

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -42,11 +43,45 @@ try {
     manager.remove({
       projectRoot,
       worktreeRoot: worktree.worktreeRoot,
-      branchRef: worktree.branchRef,
+      threadId: worktree.threadId,
+      baseSha: worktree.baseSha,
     }),
     (error: unknown) =>
       error instanceof ProjectWorktreeError && error.code === "worktree_dirty",
   );
+
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, {
+    cwd, encoding: "utf8",
+  }).trim();
+  git(projectRoot, "init", "-q");
+  git(projectRoot, "config", "user.name", "DevSpace Test");
+  git(projectRoot, "config", "user.email", "test@example.invalid");
+  git(projectRoot, "config", "commit.gpgsign", "false");
+  writeFileSync(join(projectRoot, ".gitignore"), "*.local\n");
+  git(projectRoot, "add", ".gitignore");
+  git(projectRoot, "commit", "-qm", "fixture");
+  const real = new ProjectWorktreeManager({ rootDir: managedRoot });
+  const owned = await real.create({ projectRoot, threadId: "test-owned" });
+  const checkout = owned.worktreeRoot;
+  const ignored = join(checkout, "notes.local");
+  writeFileSync(ignored, "keep these notes");
+  await assert.rejects(real.remove(owned), { code: "worktree_dirty" });
+  assert.ok(existsSync(ignored));
+  renameSync(ignored, join(root, "saved.local"));
+
+  git(checkout, "checkout", "-qb", "user-branch");
+  await assert.rejects(real.remove(owned), { code: "worktree_branch_changed" });
+  git(checkout, "checkout", "-q", "--detach");
+  await assert.rejects(real.remove(owned), { code: "worktree_branch_changed" });
+  git(checkout, "checkout", "-q", owned.branchRef.slice("refs/heads/".length));
+  writeFileSync(join(checkout, "unmerged.txt"), "committed work\n");
+  git(checkout, "add", "unmerged.txt");
+  git(checkout, "commit", "-qm", "unmerged work");
+  const tip = git(checkout, "rev-parse", "HEAD");
+  assert.equal((await real.remove(owned)).removed, true);
+  assert.equal(existsSync(checkout), false);
+  assert.equal(git(projectRoot, "rev-parse", owned.branchRef), tip);
+  assert.equal(git(projectRoot, "rev-parse", "user-branch"), owned.baseSha);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

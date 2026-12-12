@@ -92,6 +92,22 @@ try {
   });
   assertSucceeded(selectedA);
   assertSucceeded(selectedB);
+
+  // The stored tokens predate a configuration change and include execute.
+  // This server advertises only read/write, so they cannot start processes.
+  const tools = (await accountA.listTools()).tools.map((tool) => tool.name);
+  assert.ok(tools.includes("apply_patch"));
+  const disabled = await accountA.callTool({
+    name: "exec_command",
+    arguments: { operationId: "disabled-execution", program: process.execPath, args: ["--version"] },
+    _meta: accountAHostMeta,
+  });
+  assertErrorCode(disabled, "tool_unavailable");
+  assert.equal(tools.includes("exec_command"), false);
+  const denied = (disabled.structuredContent as { error: Record<string, unknown> }).error;
+  assert.equal(denied.reason, "server_scope_disabled");
+  assert.deepEqual(denied.missingScopes, ["process:execute"]);
+
   assert.doesNotMatch(JSON.stringify(selectedA.structuredContent), /executionRef/u);
   assert.doesNotMatch(JSON.stringify(selectedB.structuredContent), /executionRef/u);
 

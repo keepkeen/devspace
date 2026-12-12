@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { authorizationRootId } from "./authorization-roots.js";
+import { AuditEventStore } from "./audit-events.js";
 import { loadConfig } from "./config.js";
 import {
   DEVSPACE_CAPABILITY_SCOPES,
@@ -141,6 +142,23 @@ try {
     "tool_unavailable",
   );
   assert.doesNotMatch(JSON.stringify(malformedUnavailableTool.content), /invalid_tool_input|Expected string|Expected array/u);
+  const denied = (malformedUnavailableTool.structuredContent as {
+    error: { reason: string; missingScopes: string[]; phase: string; effectsKnown: boolean };
+  }).error;
+  assert.equal(denied.reason, "grant_scope_missing");
+  assert.deepEqual(denied.missingScopes, ["project:write", "process:execute"]);
+  assert.equal(denied.phase, "not_started");
+  assert.equal(denied.effectsKnown, true);
+  const audit = new AuditEventStore(stateDir);
+  try {
+    const [entry] = audit.query({ event: "tool_access_denied", tool: "exec_command" });
+    assert.equal(entry?.details.reason, "grant_scope_missing");
+    assert.equal(entry?.errorCode, "tool_unavailable");
+    assert.ok(entry?.connectionRef);
+    assert.doesNotMatch(JSON.stringify(entry), /not-an-array|oauth-scope-read-token/u);
+  } finally {
+    audit.close();
+  }
   const readOpen = await readClient.callTool({
     name: "project_control",
     arguments: { action: "open", operationId: "read-scope-execution" },

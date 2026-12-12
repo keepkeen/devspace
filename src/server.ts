@@ -125,6 +125,7 @@ import { isValidOperationId, operationIdSchema } from "./operation-id.js";
 import {
   formatAgentsPath,
   InstructionBudgetError,
+  InstructionContextError,
   SkillLoadError,
   SkillNotLoadedError,
   StaleWorkspaceGenerationError,
@@ -449,7 +450,7 @@ function publicToolError(error: unknown, toolName: string): PublicToolError | un
       recovery: "project_control_hydrate",
     };
   }
-  if (error instanceof StaleWorkspaceGenerationError) {
+  if (error instanceof StaleWorkspaceGenerationError || error instanceof InstructionContextError) {
     return {
       code: "project_execution_required",
       text: "Hydrate this execution with project_control before retrying.",
@@ -608,6 +609,15 @@ function publicToolError(error: unknown, toolName: string): PublicToolError | un
     };
   }
   if (error instanceof AccessDeniedError) {
+    if (toolName === toolNames.execCommand) {
+      return {
+        code: "path_denied",
+        text: "No command started. Use an existing directory inside the Project for workingDirectory and retry with a new operationId.",
+        recovery: "new_operation_id",
+        phase: "not_started",
+        effectsKnown: true,
+      };
+    }
     return toolName === toolNames.projectControl
       ? {
           code: "path_not_allowed",
@@ -855,7 +865,23 @@ function operationSemanticsFromResult(value: unknown): Omit<OperationEnvelope, "
 
 interface PendingMutationOperation {
   requestHash: string;
+  workspaceGeneration: number;
   result: Promise<unknown>;
+}
+
+function previousGenerationOperation(operationId: string): PublicActionError {
+  return new PublicActionError(
+    "operation_context_changed",
+    "This operationId was used before a Project refresh. Nothing was repeated. Verify the earlier effects before issuing another operation.",
+    {
+      retryable: false,
+      safeToRetry: false,
+      recovery: "verify_effects",
+      phase: "outcome_unknown",
+      effectsKnown: false,
+      operationId,
+    },
+  );
 }
 
 function mutationRequestHash(value: unknown): string {
@@ -918,6 +944,9 @@ async function runMutationOperation<T>(options: {
   ].join("\0");
   const inFlight = options.pending.get(identity);
   if (inFlight) {
+    if (inFlight.workspaceGeneration !== options.workspaceGeneration) {
+      throw previousGenerationOperation(options.key.operationId);
+    }
     if (inFlight.requestHash !== requestHash) {
       throw new PublicActionError(
         "operation_id_conflict",
@@ -934,6 +963,9 @@ async function runMutationOperation<T>(options: {
   }
 
   const reservation = options.store.reserve(options.key, requestHash, options.workspaceGeneration);
+  if (reservation.status === "previous_generation") {
+    throw previousGenerationOperation(options.key.operationId);
+  }
   if (reservation.status === "replay") {
     const replayed = reservation.result as T;
     const record = replayed && typeof replayed === "object" && !Array.isArray(replayed)
@@ -1092,7 +1124,7 @@ async function runMutationOperation<T>(options: {
       options.pending.delete(identity);
     }
   })();
-  options.pending.set(identity, { requestHash, result });
+  options.pending.set(identity, { requestHash, workspaceGeneration: options.workspaceGeneration, result });
   return await result;
 }
 
@@ -1625,7 +1657,7 @@ type ToolWidgetKind =
 interface ToolDefinitionMeta extends Record<string, unknown> {
   ui: {
     resourceUri: string;
-    visibility: ["model"] | ["app"];
+    visibility: ["model"] | ["app"] | ["model", "app"];
   };
   "openai/toolInvocation/invoking"?: string;
   "openai/toolInvocation/invoked"?: string;
@@ -1656,7 +1688,7 @@ function toolWidgetDescriptorMeta(
     _meta: {
       ui: {
         resourceUri: PROJECT_APP_URI,
-        visibility: ["model"],
+        visibility: kind === "list_projects" ? ["model", "app"] : ["model"],
       },
       ...(invocation
         ? {
@@ -2440,6 +2472,7 @@ export function jsonRpcRequestId(body: unknown): string | number | null {
 export function recoverableProjectExecutionError(error: unknown): string | undefined {
   return error instanceof UnknownWorkspaceError ||
     error instanceof WorkspaceResumeRequiredError ||
+    error instanceof InstructionContextError ||
     error instanceof StaleWorkspaceGenerationError
     ? publicToolError(error, toolNames.projectControl)?.text
     : undefined;
@@ -2874,6 +2907,9 @@ function authorizedProjects(
   config: ServerConfig,
   authorizedRoots: readonly string[] = currentAuthorizedRoots(),
 ): AuthorizedProject[] {
+  // The grant snapshot contains canonical paths from the start of this request.
+  // A later hot reload can remove a Project while an async open is in flight.
+  const granted = new Set(authorizedRoots);
   const configuredPaths = new Map(
     config.allowedRoots.map((path) => [
       authorizationRootId(path, config.oauth.keys.authorizationRoot),
@@ -2881,9 +2917,9 @@ function authorizedProjects(
     ]),
   );
   return buildAuthorizationRoots(
-    authorizedRoots,
+    config.allowedRoots,
     config.oauth.keys.authorizationRoot,
-  ).map((root) => ({
+  ).filter((root) => granted.has(root.path)).map((root) => ({
     ...root,
     openPath: configuredPaths.get(root.id) ?? root.path,
     projectFingerprint: projectFingerprintForRoot(
@@ -3139,10 +3175,13 @@ function ensureExecutionThread(input: {
   return { thread, ...(checkpoint ? { checkpoint } : {}) };
 }
 
-function projectInstructionContextId(executionId: string): string {
+function projectInstructionContextId(executionId: string, workspaceGeneration: number): string {
+  // An execution survives a roots refresh. Its acknowledgements do not.
   const digest = createHash("sha256")
-    .update("devspace:project-instruction-context:v1\0", "utf8")
+    .update("devspace:project-instruction-context:v2\0", "utf8")
     .update(executionId, "utf8")
+    .update("\0", "utf8")
+    .update(String(workspaceGeneration), "utf8")
     .digest("hex")
     .slice(0, 32);
   return `ictx_${digest}`;
@@ -3158,7 +3197,7 @@ async function createProjectExecutionRecord(
 ): Promise<ProjectExecutionRecord> {
   const instructionContextId = workspaces.createInstructionContext(
     context.workspace,
-    projectInstructionContextId(execution.executionId),
+    projectInstructionContextId(execution.executionId, context.workspace.stateGeneration),
   );
   const rootInstructionsAcknowledged = workspaces.rootAgentsFilesAcknowledged(
     context.workspace,
@@ -3186,6 +3225,20 @@ async function createProjectExecutionRecord(
       ...(rootInstructionsAcknowledged ? { acknowledgedInstructionScopes: ["."] } : {}),
     },
   };
+}
+
+function unavailableProjectExecution(): PublicActionError {
+  return new PublicActionError(
+    "project_execution_not_found",
+    "The session-bound execution is invalid, expired, or unavailable to this authorization. Open or resume a Project context in this ChatGPT session.",
+    {
+      retryable: true,
+      safeToRetry: true,
+      recovery: "project_control_open",
+      phase: "not_started",
+      effectsKnown: true,
+    },
+  );
 }
 
 async function hydrateActiveProjectExecution(input: {
@@ -3239,17 +3292,7 @@ async function hydrateActiveProjectExecution(input: {
         },
       );
     }
-    throw new PublicActionError(
-      "project_execution_not_found",
-      "The session-bound execution is invalid, expired, or unavailable to this authorization. Open or resume a Project context in this ChatGPT session.",
-      {
-        retryable: true,
-        safeToRetry: true,
-        recovery: "project_control_open",
-        phase: "not_started",
-        effectsKnown: true,
-      },
-    );
+    throw unavailableProjectExecution();
   }
   const project = input.projects.find((candidate) =>
     candidate.id === execution.projectRef &&
@@ -3351,8 +3394,14 @@ async function hydrateActiveProjectExecution(input: {
     );
   }
 
-  let activeExecution = execution;
-  if (!execution.workspaceId) {
+  // Reading instructions yields to hot reload, Thread closure and grant
+  // revocation. Opening the checkout may even have reactivated a closed alias.
+  let activeExecution = input.runtime.store.resolveActive(execution.executionId, input.authorization);
+  if (!activeExecution) {
+    input.workspaces.closeWorkspace(input.authorization.principalId, context.workspace.id);
+    throw unavailableProjectExecution();
+  }
+  if (!activeExecution.workspaceId) {
     activeExecution = input.runtime.store.activate(
       execution.executionId,
       input.authorization,
@@ -3362,7 +3411,7 @@ async function hydrateActiveProjectExecution(input: {
           ? { workspaceRoot: context.workspace.root }
           : {}),
       },
-    ) ?? execution;
+    ) ?? activeExecution;
   }
   if (activeExecution.workspaceId !== context.workspace.id) {
     input.runtime.store.quarantine(
@@ -4838,18 +4887,30 @@ function createMcpServer(
 
   registerAppTool(server, toolNames.listProjects, {
     title: "List projects",
-    description: "List approved Projects; pass projectRef only when the user wants to inspect resumable Tasks for one selected Project.",
+    description: "List approved Projects. Continue with afterProjectRef=nextAfterProjectRef, or pass projectRef alone to inspect one Project’s saved Tasks.",
     inputSchema: {
       projectRef: z.string().min(1).max(128).optional(),
+      afterProjectRef: z.string().min(1).max(128).optional(),
     },
     ...toolWidgetDescriptorMeta(config, "list_projects", {
       invoking: "Loading projects…",
       invoked: "Projects ready",
     }),
     annotations: READ_TOOL_ANNOTATIONS,
-  }, async ({ projectRef }) => {
+  }, async ({ projectRef, afterProjectRef }) => {
+    const startedAt = performance.now();
     const authorizedProjectList = authorizedProjects(config)
       .sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id));
+    const afterIndex = afterProjectRef
+      ? authorizedProjectList.findIndex((project) => project.id === afterProjectRef)
+      : -1;
+    if (afterProjectRef && (projectRef || afterIndex < 0)) {
+      throw new PublicActionError(
+        "invalid_project_page",
+        "Call list_projects without arguments to restart. Use afterProjectRef only for the next global page.",
+        { retryable: true, safeToRetry: true, recovery: "list_projects", phase: "not_started", effectsKnown: true },
+      );
+    }
     const requestedProject = projectRef
       ? authorizedProjectList.find((project) => project.id === projectRef)
       : undefined;
@@ -4866,7 +4927,7 @@ function createMcpServer(
         },
       );
     }
-    const candidateProjects = requestedProject ? [requestedProject] : authorizedProjectList;
+    const candidateProjects = requestedProject ? [requestedProject] : authorizedProjectList.slice(afterIndex + 1);
     const projectPage = modelProjectListingPage(candidateProjects);
     const projects = projectPage.projects;
     const resumableCounts = new Map(
@@ -4881,7 +4942,7 @@ function createMcpServer(
           totalLimit: MAX_RESUMABLE_PROJECT_HANDOFFS,
         })
       : undefined;
-    const pickerLabels = projectPickerLabels(projects);
+    const pickerLabels = projectPickerLabels(authorizedProjectList);
     const tasks = listing?.handoffs.map((handoff) => ({
       taskRef: encodeProjectHandoffRef(
         handoff.handoffId,
@@ -4900,6 +4961,11 @@ function createMcpServer(
     const truncated =
       projectPage.truncated ||
       (listing?.truncated ?? false);
+    logToolCall(config, {
+      tool: toolNames.listProjects,
+      success: true,
+      durationMs: Math.round(performance.now() - startedAt),
+    });
     return {
       content: [textBlock(
         requestedProject
@@ -4909,6 +4975,7 @@ function createMcpServer(
       structuredContent: {
         projects: entries,
         truncated,
+        ...(projectPage.truncated ? { nextAfterProjectRef: projects.at(-1)!.id } : {}),
         taskTrust: "untrusted",
       },
       _meta: {
@@ -5357,6 +5424,41 @@ function createMcpServer(
           },
         };
       }
+      const closeIdleWorkspaces = (executionIds: readonly string[]) => {
+        const active: ProjectExecution[] = [];
+        const busy = () => new PublicActionError(
+          "project_busy",
+          "This Thread still has an active operation or process. Wait for it to finish before changing the Thread.",
+          {
+            retryable: true, safeToRetry: true, recovery: "retry_after_project_process",
+            phase: "not_started", effectsKnown: true, operationId: input.operationId,
+          },
+        );
+        // Check all bindings before changing any of them. A background command
+        // can still be running after releasing its Project lock.
+        for (const id of executionIds) {
+          const execution = projectExecutionRuntime.store.resolveActive(id, authorization);
+          if (!execution) {
+            if (projectExecutionRuntime.store.isOpen(id)) {
+              throw new PublicActionError(
+                "project_thread_unavailable",
+                "This Thread has an open execution outside the current authorization.",
+                { recovery: "project_thread_control_list", phase: "not_started", effectsKnown: true },
+              );
+            }
+            continue;
+          }
+          if (execution.workspaceId && (
+            processSessions.hasActive(connectionPrincipalId, execution.workspaceId) ||
+            workspaces.workspaceBusy(connectionPrincipalId, execution.workspaceId)
+          )) throw busy();
+          active.push(execution);
+        }
+        for (const { workspaceId } of active) {
+          if (workspaceId && !workspaces.closeWorkspace(connectionPrincipalId, workspaceId)) throw busy();
+        }
+        return active;
+      };
       if (
         input.action === "pause" ||
         input.action === "archive" ||
@@ -5380,24 +5482,7 @@ function createMcpServer(
           thread.threadId,
           profileId,
         );
-        for (const executionId of executionIds) {
-          const execution = projectExecutionRuntime.store.resolveActive(executionId, authorization);
-          if (execution?.workspaceId && !workspaces.closeWorkspace(connectionPrincipalId, execution.workspaceId)) {
-            throw new PublicActionError(
-              "project_busy",
-              "The Project thread still has an active operation or process. Pause it after that work finishes.",
-              {
-                retryable: true,
-                safeToRetry: true,
-                recovery: "retry_after_project_process",
-                phase: "not_started",
-                effectsKnown: true,
-                operationId: input.operationId,
-              },
-            );
-          }
-        }
-        for (const executionId of executionIds) {
+        for (const { executionId } of closeIdleWorkspaces(executionIds)) {
           projectExecutionRuntime.store.close(
             executionId,
             `Project thread ${input.action} requested explicitly.`,
@@ -5477,12 +5562,21 @@ function createMcpServer(
         | Awaited<ReturnType<ProjectWorktreeManager["status"]>>
         | undefined;
       if (thread.checkoutKind === "worktree") {
+        assertOAuthScopes(["project:read", "project:write"]);
         try {
           managedWorktreeStatus = await projectExecutionRuntime.worktrees.status(
             thread.checkoutRoot,
+            thread.threadId,
           );
         } catch (error) {
           if (!(error instanceof ProjectWorktreeError)) throw error;
+          if (error.code === "worktree_branch_changed") {
+            throw new PublicActionError(
+              "project_worktree_branch_changed",
+              "The worktree is detached or on another branch. Preserve your commits and restore its managed branch before closing.",
+              { recovery: "inspect_local_worktree_state", phase: "not_started", effectsKnown: true },
+            );
+          }
           throw new PublicActionError(
             "project_worktree_unavailable",
             "The managed Project worktree is unavailable. Restore it or inspect the local DevSpace state before closing this Thread.",
@@ -5499,7 +5593,7 @@ function createMcpServer(
         if (managedWorktreeStatus.dirty) {
           throw new PublicActionError(
             "project_worktree_dirty",
-            "The managed Project worktree has uncommitted changes. Review or hand off those changes before closing the Thread.",
+            "The managed worktree contains changes, untracked or ignored files. Review and preserve them before closing.",
             {
               retryable: true,
               safeToRetry: true,
@@ -5511,6 +5605,7 @@ function createMcpServer(
           );
         }
       }
+      const closingExecutions = closeIdleWorkspaces(executionIds);
       projectExecutionRuntime.threads.appendCheckpoint({
         threadId: thread.threadId,
         profileId,
@@ -5522,29 +5617,13 @@ function createMcpServer(
           checkoutKind: thread.checkoutKind,
         },
       });
-      for (const executionId of executionIds) {
-        const execution = projectExecutionRuntime.store.resolveActive(executionId, authorization);
-        if (execution?.workspaceId && !workspaces.closeWorkspace(connectionPrincipalId, execution.workspaceId)) {
-          throw new PublicActionError(
-            "project_busy",
-            "The Project thread still has an active operation or process. Close it after that work finishes.",
-            {
-              retryable: true,
-              safeToRetry: true,
-              recovery: "retry_after_project_process",
-              phase: "not_started",
-              effectsKnown: true,
-              operationId: input.operationId,
-            },
-          );
-        }
-      }
       if (thread.checkoutKind === "worktree" && project && managedWorktreeStatus) {
         try {
           await projectExecutionRuntime.worktrees.remove({
             projectRoot: project.path,
             worktreeRoot: thread.checkoutRoot,
-            branchRef: managedWorktreeStatus.branchRef,
+            threadId: thread.threadId,
+            baseSha: thread.gitBase,
           });
         } catch (error) {
           if (!(error instanceof ProjectWorktreeError)) throw error;
@@ -5562,7 +5641,7 @@ function createMcpServer(
           );
         }
       }
-      for (const executionId of executionIds) {
+      for (const { executionId } of closingExecutions) {
         projectExecutionRuntime.store.close(executionId, "Project thread closed explicitly.");
       }
       projectExecutionRuntime.threads.setStatus(thread.threadId, profileId, "closed");
@@ -5871,8 +5950,8 @@ function createMcpServer(
         await projectExecutionRuntime.worktrees.remove({
           projectRoot: selected.path,
           worktreeRoot: managedWorktree.worktreeRoot,
-          branchRef: managedWorktree.branchRef,
-          force: true,
+          threadId: managedWorktree.threadId,
+          baseSha: managedWorktree.baseSha,
         }).catch(() => undefined);
         throw error;
       }
@@ -7638,7 +7717,20 @@ function createServerWithStateLease(
   }> => {
     const operation = rootsReloadTail.then(async () => {
       const nextRoots = managesRuntimeConfig ? loadConfig().allowedRoots : config.allowedRoots;
-      const update = workspaces.applyAllowedRoots(nextRoots);
+      // A Project is an explicit catalog entry. An ancestor may still authorize
+      // file access, but cannot keep a removed Project's processes alive.
+      const nextProjects = new Map(buildAuthorizationRoots(
+        nextRoots,
+        config.oauth.keys.authorizationRoot,
+      ).map((root) => [root.id, root.path]));
+      const retired = projectExecutionRuntime.store.listOpen().filter((execution) =>
+        nextProjects.get(execution.projectRef) !== execution.canonicalSourceRoot
+      );
+      const update = workspaces.applyAllowedRoots(nextRoots, retired.flatMap((execution) =>
+        execution.workspaceId
+          ? [{ workspaceId: execution.workspaceId, connectionPrincipalId: execution.principalId }]
+          : []
+      ));
       config.allowedRoots = [...nextRoots];
       const persistencePending = update.persistenceFailures > 0;
       for (const invalidated of update.invalidated) {
@@ -7648,10 +7740,7 @@ function createServerWithStateLease(
         );
       }
       const invalidatedExecutionWorkspaces = new Set<string>();
-      for (const execution of projectExecutionRuntime.store.listOpen()) {
-        if (pathAllowedByAuthorizationRoots(execution.canonicalSourceRoot, config.allowedRoots)) {
-          continue;
-        }
+      for (const execution of retired) {
         projectExecutionRuntime.store.close(
           execution.executionId,
           "The source Project was removed from the allowed roots.",
@@ -8242,6 +8331,7 @@ function createServerWithStateLease(
     res.once("finish", release);
     res.once("close", release);
     bearerAuth(req, res, (error?: unknown) => {
+      if (released || req.aborted || res.destroyed || res.writableEnded) return;
       if (error) {
         next(error);
         return;
@@ -8283,6 +8373,7 @@ function createServerWithStateLease(
   });
 
   app.all("/mcp", async (req, res) => {
+    if (req.aborted || res.destroyed || res.writableEnded) return;
     const requestId = res.locals.requestId as string | undefined;
     const sessionId = req.header("mcp-session-id");
     const initializeRequest = req.method === "POST" && isInitializeRequest(req.body);
@@ -8589,39 +8680,42 @@ function createServerWithStateLease(
       // Tool availability and authorization are checked before schema details,
       // so one grant cannot use validation errors to inspect another grant's
       // larger tool surface.
-      if (toolCall && enabledTools && !enabledTools.has(toolCall.name)) {
-        sendCallToolErrorResult(
-          res,
-          `${toolCall.name} is not available to this authorization or static Connector profile.`,
-          jsonRpcRequestId(req.body),
-          "tool_unavailable",
-          {
-            operationId: toolCallOperationId(req.body),
-            mutation: toolCallIsMutation(req.body),
-            recovery: "refresh_tools_or_reauthorize",
-          },
-        );
-        return;
-      }
       const requiredCallScopes = requiredOAuthScopesForToolCall(req.body);
-      const missingCallScopes = missingOAuthScopes(
-        oauthAuthorization.scopes,
-        requiredCallScopes,
-      );
-      if (toolCall && missingCallScopes.length > 0) {
+      const missingCallScopes = missingOAuthScopes(oauthAuthorization.scopes, requiredCallScopes);
+      const notEnabled = toolCall && enabledTools && !enabledTools.has(toolCall.name);
+      if (toolCall && (notEnabled || missingCallScopes.length > 0)) {
+        const knownTool = requiredCallScopes.length > 0;
+        const disabledScopes = missingCallScopes.filter((scope) => !config.oauth.scopes.includes(scope));
+        const code = notEnabled ? "tool_unavailable" : "insufficient_scope";
+        const reason = disabledScopes.length ? "server_scope_disabled"
+          : missingCallScopes.length ? "grant_scope_missing" : "tool_not_registered";
+        const message = disabledScopes.length
+          ? `${toolCall.name} requires disabled server scope(s): ${disabledScopes.join(", ")}. Ask the owner to enable them before reauthorizing.`
+          : missingCallScopes.length
+            ? `Reauthorize DevSpace for ${toolCall.name} with the missing OAuth scope(s): ${missingCallScopes.join(", ")}.`
+            : "The requested tool is unavailable. Refresh the connector tool list.";
+        logEvent(config.logging, "warn", "tool_access_denied", {
+          requestId,
+          ...correlationLogFields(connectionPrincipalId, undefined, oauthClientId, auditReferenceKey),
+          tool: knownTool ? toolCall.name : "unknown",
+          errorCode: code,
+          reason,
+          phase: "not_started",
+          effectsKnown: true,
+        });
         sendCallToolErrorResult(
           res,
-          `Reauthorize DevSpace with the required OAuth scope(s): ${missingCallScopes.join(", ")}.`,
+          message,
           jsonRpcRequestId(req.body),
-          "insufficient_scope",
+          code,
           {
             operationId: toolCallOperationId(req.body),
             mutation: toolCallIsMutation(req.body),
-            recovery: "reauthorize_oauth",
-            wwwAuthenticate: oauthBearerChallenge(
-              resourceMetadataUrl,
-              missingCallScopes,
-            ),
+            recovery: notEnabled ? "refresh_tools_or_reauthorize" : "reauthorize_oauth",
+            details: { reason, ...(missingCallScopes.length ? { missingScopes: missingCallScopes } : {}) },
+            ...(!notEnabled && !disabledScopes.length
+              ? { wwwAuthenticate: oauthBearerChallenge(resourceMetadataUrl, missingCallScopes) }
+              : {}),
           },
         );
         return;
@@ -8640,7 +8734,6 @@ function createServerWithStateLease(
       );
       const lease = projectToolLease(req.body);
       const rootLockMode = projectToolRootLockMode(req.body);
-      const lacksRequiredOAuthScope = missingCallScopes.length > 0;
       const toolInputSchema = toolCall && requestServer
         ? toolInputSchemasByServer.get(requestServer)?.get(toolCall.name)
         : undefined;
@@ -8777,12 +8870,26 @@ function createServerWithStateLease(
           projectExecution,
           ...(retainWorkspaceRootLease ? { retainWorkspaceRootLease } : {}),
         },
-        () => transport.handleRequest(req, res, req.body),
+        () => {
+          // Hydration and lock acquisition may outlive a disconnected client.
+          // Once dispatched, managed processes retain their normal lifecycle.
+          if (req.aborted || res.destroyed || res.writableEnded) {
+            if (toolCall) logEvent(config.logging, "info", "tool_dispatch_skipped", {
+              requestId,
+              ...correlationLogFields(connectionPrincipalId, correlation.workspaceId, oauthClientId),
+              tool: toolCall.name,
+              reason: "client_disconnected",
+              phase: "not_started",
+              effectsKnown: true,
+            });
+            return;
+          }
+          return transport.handleRequest(req, res, req.body);
+        },
       );
       if (
         lease === "shared" &&
         projectExecution &&
-        !lacksRequiredOAuthScope &&
         rootLockMode !== undefined
       ) {
         await workspaces.withWorkspaceOperation(

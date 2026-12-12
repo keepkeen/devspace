@@ -126,8 +126,9 @@ node dist/cli.js serve
 DEVSPACE_OAUTH_SCOPES=project:read,project:write,process:execute node dist/cli.js serve
 ```
 
-若只需要查看项目，可使用 `DEVSPACE_OAUTH_SCOPES=project:read`。修改 scopes 后必须
-重启服务、在 ChatGPT 中 Refresh 连接并重新授权；已有 grant 不会被静默扩权。
+若只需要查看项目，可使用 `DEVSPACE_OAUTH_SCOPES=project:read`。修改 scopes 后需重启
+服务并在 ChatGPT 中刷新工具列表。每次调用只允许服务和当前 token 都已批准的能力。
+收紧配置对旧 token 同样有效。要获得之前未授权的能力，需要重新授权。
 
 保持 `serve` 和上一步的隧道持续运行。在第三个终端执行后续健康检查，并在使用
 ChatGPT 期间不要关闭前两个进程。
@@ -180,6 +181,10 @@ OpenAI 官方文档为准。
 与文件内容一致的总结。只有一个已授权 Project 时，模型可以直接 `open`；有多个 Project
 时才需要先调用 `list_projects`。`open` 或 `resume` 仅在返回 `nextCursor` 时才需要继续
 `hydrate`。根指令尚未加载完成时，其他 Project 工具会被暂时门控。
+
+默认的 `widgets=full` 模式支持在选择卡里展开某个项目的保存任务，也可以继续加载
+下一页项目。浏览列表不会启动执行或向对话发送消息。点击具体任务后，卡片才会把
+恢复请求发给 ChatGPT，不会把任务标题或摘要拼进请求。
 
 确认只读流程正确后，再尝试一个可审阅的小修改：
 
@@ -318,6 +323,16 @@ node dist/cli.js audit health --json
 活跃 ChatGPT OAuth 授权。这个 additive-only 操作会保留现有 access token、refresh token
 和 MCP session，并在下一次工具调用时生效；它不会扩展其他客户端，也不支持热撤权。
 其他配置通常需要重启后端。
+
+有多个活跃授权时，先选定目标再追加项目。**撤销所有 ChatGPT 授权** 会影响所有账号。
+从全局列表移除某个 Project，会关闭该项目的执行并清理其受管进程，保留本地文件。
+若账号仍获准访问父目录，它仍可通过父目录访问子目录的文件。重新加入相同路径时，
+曾授权过该路径的 grant 可能重新看到该项目，但已关闭的执行不会恢复。
+
+排查工具不可用时，可运行 `node dist/cli.js audit --event tool_access_denied`。
+`server_scope_disabled` 表示后端没开放所需能力，`grant_scope_missing` 表示当前授权
+缺少相应权限。若重试收到 `operation_context_changed`，先查看原任务输出或实际文件，
+确认先前的操作是否完成，避免直接换 ID 重复提交。
 
 仓库提供一个面向已配置 macOS 用户 LaunchAgent 的
 [一次性部署助手](./docs/macos-launchd-deployment.md)，带锁、就绪验证和回滚。它不是首次

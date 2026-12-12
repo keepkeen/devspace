@@ -147,6 +147,7 @@ authorization epoch, scopes, and approved Projects.
 | Variable | Purpose |
 | --- | --- |
 | `DEVSPACE_OAUTH_OWNER_TOKEN` | Owner password used to approve OAuth. Must be kept secret. |
+| `DEVSPACE_OAUTH_SCOPES` | Comma-separated server capability ceiling, default `project:read,project:write`. |
 | `DEVSPACE_MASTER_KEY` | Persistent key material for server-side identifiers and tokens. Prefer the auth-file value created by `init`. |
 | `DEVSPACE_OAUTH_ACCESS_TOKEN_TTL_SECONDS` | Access-token lifetime. |
 | `DEVSPACE_OAUTH_REFRESH_TOKEN_TTL_SECONDS` | Refresh-token lifetime. |
@@ -168,8 +169,13 @@ Their meanings are:
 | `project:write` | Apply patches. |
 | `process:execute` | Explicit high-trust opt-in for process input/output and, together with `project:write`, command creation. |
 
-The approval page verifies the Owner password and selects Projects and
-capabilities for that grant. Multiple grants may remain active concurrently,
+The approval page verifies the Owner password, displays requested capabilities
+and lets the owner select Projects for that grant. Effective tool permissions
+are the intersection of the token's approved scopes and the running server's
+configured scopes. Narrowing the configuration limits existing tokens on the
+next startup without changing their grants. Re-enabling a scope can restore it
+for already approved tokens, but does not add it to other tokens.
+Multiple grants may remain active concurrently,
 including grants issued through the same OAuth client. Each bearer retains its
 own exact grant, authorization epoch, scopes, and approved Projects.
 

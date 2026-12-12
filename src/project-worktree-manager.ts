@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, realpath, rm, stat } from "node:fs/promises";
+import { mkdir, realpath, stat } from "node:fs/promises";
+import { devNull } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
@@ -36,6 +37,7 @@ export class ProjectWorktreeError extends Error {
       | "worktree_exists"
       | "worktree_not_found"
       | "worktree_dirty"
+      | "worktree_branch_changed"
       | "git_failed",
     message: string,
   ) {
@@ -77,7 +79,7 @@ export class ProjectWorktreeManager {
       .digest("hex")
       .slice(0, 20);
     const worktreeRoot = join(this.rootDir, projectBucket, worktreeId);
-    const branchRef = `refs/heads/devspace/thread-${safeRefComponent(threadId)}-${worktreeId.slice(0, 8)}`;
+    const branchRef = managedBranchRef(threadId, worktreeId);
     try {
       await stat(worktreeRoot);
       throw new ProjectWorktreeError("worktree_exists", "Managed worktree path already exists.");
@@ -86,20 +88,17 @@ export class ProjectWorktreeManager {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     await mkdir(dirname(worktreeRoot), { recursive: true, mode: 0o700 });
-    try {
-      await this.git(projectRoot, [
-        "worktree",
-        "add",
-        "-b",
-        branchRef.replace(/^refs\/heads\//u, ""),
-        "--",
-        worktreeRoot,
-        baseSha,
-      ]);
-    } catch (error) {
-      await rm(worktreeRoot, { recursive: true, force: true }).catch(() => undefined);
-      throw error;
-    }
+    // Git owns cleanup on failure. A path appearing after stat() may belong
+    // to another actor, so never recursively remove it on an add error.
+    await this.git(projectRoot, [
+      "worktree",
+      "add",
+      "-b",
+      branchRef.replace(/^refs\/heads\//u, ""),
+      "--",
+      worktreeRoot,
+      baseSha,
+    ]);
     return {
       worktreeId,
       threadId,
@@ -111,13 +110,16 @@ export class ProjectWorktreeManager {
     };
   }
 
-  async status(worktreeRoot: string): Promise<ProjectWorktreeStatus> {
+  async status(worktreeRoot: string, expectedThreadId?: string): Promise<ProjectWorktreeStatus> {
     const root = await this.assertManagedWorktree(worktreeRoot);
     const [porcelain, branchRef, headSha] = await Promise.all([
-      this.git(root, ["status", "--porcelain=v1", "--untracked-files=all"]),
+      this.git(root, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"]),
       this.git(root, ["symbolic-ref", "-q", "HEAD"]).catch(() => ""),
       this.git(root, ["rev-parse", "HEAD"]),
     ]);
+    if (expectedThreadId && branchRef.trim() !== managedBranchRef(expectedThreadId, basename(root))) {
+      throw new ProjectWorktreeError("worktree_branch_changed", "The managed worktree branch changed or HEAD is detached.");
+    }
     return {
       dirty: porcelain.length > 0,
       branchRef: branchRef.trim(),
@@ -159,13 +161,13 @@ export class ProjectWorktreeManager {
   async remove(input: {
     projectRoot: string;
     worktreeRoot: string;
-    branchRef?: string;
-    force?: boolean;
+    threadId: string;
+    baseSha?: string;
   }): Promise<{ removed: boolean; dirty: boolean }> {
     const projectRoot = await realpath(input.projectRoot);
     const worktreeRoot = await this.assertManagedWorktree(input.worktreeRoot);
-    const status = await this.status(worktreeRoot);
-    if (status.dirty && input.force !== true) {
+    const status = await this.status(worktreeRoot, boundedId(input.threadId, "threadId"));
+    if (status.dirty) {
       throw new ProjectWorktreeError(
         "worktree_dirty",
         "Dirty managed worktrees are never removed automatically.",
@@ -174,13 +176,14 @@ export class ProjectWorktreeManager {
     await this.git(projectRoot, [
       "worktree",
       "remove",
-      ...(input.force === true ? ["--force"] : []),
       "--",
       worktreeRoot,
     ]);
-    if (input.branchRef) {
-      const branch = input.branchRef.replace(/^refs\/heads\//u, "");
-      await this.git(projectRoot, ["branch", "-D", "--", branch]).catch(() => undefined);
+    // A clean checkout can still contain unique commits. Retain its branch
+    // whenever the tip moved, and let Git refuse any unsafe deletion.
+    if (input.baseSha && status.headSha === input.baseSha) {
+      const branch = status.branchRef.replace(/^refs\/heads\//u, "");
+      await this.git(projectRoot, ["branch", "-d", "--", branch]).catch(() => undefined);
     }
     return { removed: true, dirty: status.dirty };
   }
@@ -200,6 +203,7 @@ export class ProjectWorktreeManager {
     }
     const relativeRoot = relative(managedRoot, root);
     if (
+      relativeRoot === "" ||
       relativeRoot === ".." ||
       relativeRoot.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) ||
       isAbsolute(relativeRoot)
@@ -236,7 +240,11 @@ export class ProjectWorktreeManager {
 }
 
 async function defaultRunGit(cwd: string, args: string[]): Promise<string> {
-  const result = await execFileAsync("git", args, {
+  const result = await execFileAsync("git", [
+    "-c", `core.hooksPath=${devNull}`,
+    "-c", "core.fsmonitor=false",
+    ...args,
+  ], {
     cwd,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
@@ -248,6 +256,10 @@ async function defaultRunGit(cwd: string, args: string[]): Promise<string> {
     },
   });
   return result.stdout;
+}
+
+function managedBranchRef(threadId: string, worktreeId: string): string {
+  return `refs/heads/devspace/thread-${safeRefComponent(threadId)}-${worktreeId.slice(0, 8)}`;
 }
 
 function safeRefComponent(value: string): string {

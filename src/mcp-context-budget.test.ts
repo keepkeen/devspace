@@ -131,6 +131,7 @@ const config = loadConfig({
   DEVSPACE_SKILL_PATHS: trustedSkillRoot,
   DEVSPACE_ADMIN_SKILLS_DIR: adminSkillRoot,
   DEVSPACE_OAUTH_OWNER_TOKEN: "context-budget-owner-token-long-enough",
+  DEVSPACE_OAUTH_SCOPES: DEVSPACE_CAPABILITY_SCOPES.join(","),
   DEVSPACE_WIDGETS: "changes",
   DEVSPACE_LOG_LEVEL: "silent",
   PORT: "1",

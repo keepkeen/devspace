@@ -372,7 +372,7 @@ function AdminForm({
     setSelectedGrantRef((current) =>
       payload.grants.some((grant) => grant.grantRef === current)
         ? current
-        : payload.grants[0]?.grantRef ?? ""
+        : payload.grants.length === 1 ? payload.grants[0]!.grantRef : ""
     );
   }
 
@@ -451,7 +451,10 @@ function AdminForm({
       });
       setRevokeArmed(false);
       setRevokeState("success");
-      await refreshDiagnostics();
+      setGrantRoots(null);
+      setSelectedGrantRef("");
+      setSelectedGrantRootIds([]);
+      await Promise.all([refreshDiagnostics(), refreshGrantRoots()]);
     } catch {
       setRevokeState("error");
     }
@@ -633,9 +636,18 @@ function AdminForm({
               <div className="subsection security-actions">
                 <h3>诊断与安全</h3>
                 <p>诊断包仅包含汇总信息，不含路径、客户端 ID、令牌或错误详情。</p>
-                <div className="row-actions"><a className="secondary-button" href="/api/diagnostics/bundle" download>下载脱敏诊断包</a>{!revokeArmed && <button type="button" className="danger-button" onClick={() => { setRevokeArmed(true); setRevokeState("idle"); }}>撤销当前 ChatGPT 授权</button>}</div>
-                {revokeArmed && <div className="danger-confirm" role="alert"><strong>当前 ChatGPT 授权及其令牌会立即失效。</strong><div className="row-actions"><button type="button" className="quiet-button" onClick={() => setRevokeArmed(false)} disabled={revokeState === "working"}>取消</button><button type="button" className="danger-button" onClick={() => void revokeAllClientsAndTokens()} disabled={revokeState === "working"}>{revokeState === "working" ? "正在撤销…" : "确认撤销"}</button></div></div>}
-                {revokeState === "success" && <p className="field-help success" role="status">当前 ChatGPT 授权已撤销。</p>}
+                <div className="row-actions">
+                  <a className="secondary-button" href="/api/diagnostics/bundle" download>下载脱敏诊断包</a>
+                  {!revokeArmed && <button type="button" className="danger-button" onClick={() => { setRevokeArmed(true); setRevokeState("idle"); }}>撤销所有 ChatGPT 授权</button>}
+                </div>
+                {revokeArmed && <div className="danger-confirm" role="alert">
+                  <strong>所有账号的连接和令牌都会失效，运行中的命令将被终止。每个账号都需要重新授权。</strong>
+                  <div className="row-actions">
+                    <button type="button" className="quiet-button" onClick={() => setRevokeArmed(false)} disabled={revokeState === "working"}>取消</button>
+                    <button type="button" className="danger-button" onClick={() => void revokeAllClientsAndTokens()} disabled={revokeState === "working"}>{revokeState === "working" ? "正在撤销…" : "确认撤销所有授权"}</button>
+                  </div>
+                </div>}
+                {revokeState === "success" && <p className="field-help success" role="status">所有 ChatGPT 授权已撤销。</p>}
                 {revokeState === "error" && <p className="field-error" role="alert">撤销失败；确认可能已过期，请刷新运行数据后重试。</p>}
               </div>
             </div>
@@ -657,7 +669,7 @@ function AdminForm({
               {config.allowedRoots.map((root, index) => <div className="item-row" key={`${root}-${index}`}><div className="item-value"><code title={root}>{root}</code><FieldMeta path={`allowedRoots.${index}`} overrides={overrides} warnings={warnings} issues={issuesByPath} /></div><button type="button" className="remove-button" onClick={() => removeRoot(index)} aria-label={`移除目录 ${root}`} title={config.allowedRoots.length <= 1 ? "至少保留一个目录" : "会终止相关命令并清除受影响的 Project 绑定；不会删除任何项目文件"} disabled={overrides.includes("allowedRoots") || config.allowedRoots.length <= 1}>移除</button></div>)}
             </div>
             <AddField id="new-root" label="添加目录" value={newRoot} onChange={(value) => { setNewRoot(value); setRootError(null); }} onAdd={addRoot} placeholder="/Users/you/code/project" help={overrides.includes("allowedRoots") ? "DEVSPACE_ALLOWED_ROOTS 已锁定此项；请修改启动环境并重启后端。" : "请输入本机绝对路径。保存会立即扩大全局上限，但不会自动扩展任何已有客户端授权。"} error={rootError} disabled={overrides.includes("allowedRoots")} />
-            <p className="field-help">移除目录会终止相关命令并清除受影响的 Project 绑定，但绝不会删除项目文件。</p>
+            <p className="field-help">移除目录会关闭该 Project 的执行并终止受管命令，保留本地文件。如果父目录仍有授权，仍可从父目录访问这些文件。重新加入相同路径时，曾获授权的客户端可能恢复访问。</p>
           </div>
           <div className="subsection divided grant-roots-section">
             <div className="subsection-heading"><div><h3>ChatGPT 客户端 Project 授权</h3><p>只给一个明确的活跃 OAuth 授权追加 Project。保存后，现有 token 和 MCP session 保持有效，下一次工具调用立即生效。</p></div><button type="button" className="quiet-button" onClick={() => void refreshGrantRoots()} disabled={grantRootsState === "loading" || grantRootsState === "working"}>{grantRootsState === "loading" ? "加载中…" : "刷新授权"}</button></div>
@@ -668,6 +680,7 @@ function AdminForm({
               <div className="field">
                 <label htmlFor="grant-root-client">目标授权</label>
                 <select id="grant-root-client" value={selectedGrantRef} onChange={(event) => { setSelectedGrantRef(event.target.value); setSelectedGrantRootIds([]); setGrantRootsState("ready"); }} disabled={grantRootsState === "working"}>
+                  {grantRoots.grants.length > 1 && <option value="" disabled>请选择要追加 Project 的授权</option>}
                   {grantRoots.grants.map((grant) => <option key={grant.grantRef} value={grant.grantRef}>{grant.clientName} · {grant.oauthClientRef} · 最近使用 {formatTimestamp(grant.lastUsedAt)}</option>)}
                 </select>
                 {selectedGrant && <p className="field-help mono">{selectedGrant.grantRef} · 创建于 {new Date(selectedGrant.createdAt).toLocaleString()}</p>}

@@ -145,7 +145,7 @@ Project again, then resume. Create another logical context with a new
 `operationId` only when that is the intended action. DevSpace does not repair or
 change Git state.
 
-## `insufficient_scope`
+## `tool_unavailable` or `insufficient_scope`
 
 The active OAuth grant lacks the capability required by the tool. The public
 scopes are:
@@ -155,8 +155,20 @@ scopes are:
 - `project:write` for patches;
 - `process:execute` for commands and process interaction.
 
-Approve a new grant with the required capabilities. Other active grants remain
-valid.
+Check `error.missingScopes` and `error.reason` when present. For
+`server_scope_disabled`, the owner must first enable the scope in the backend
+configuration and restart it. For `grant_scope_missing`, authorize the
+connection with the required scopes. Hot-adding a Project does not add scopes.
+For `tool_not_registered`, refresh the tool list. The local audit command
+`devspace audit --event tool_access_denied` identifies requests rejected at
+this gate. It cannot see calls blocked before reaching DevSpace.
+
+## `operation_context_changed`
+
+An earlier use of the operation ID belongs to a previous Project generation.
+The retry did not execute again. Check the file, process, or retained output
+before deciding whether a new operation is needed. Never change the ID just
+to get past this error.
 
 ## Added root or Project is still missing
 

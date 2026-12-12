@@ -773,12 +773,15 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     if (!grant) {
       throw new InvalidTokenError("Access token does not match its authorization grant");
     }
+    // Validate the original token against its grant first. A restart may have
+    // narrowed the server policy since issuance; enforce that ceiling without
+    // rewriting any grants or giving older tokens newly enabled capabilities.
     return {
       clientId: authInfo.clientId,
       grantId: grant.grantId,
       connectionPrincipalId: grant.principalId,
       authorizationEpoch: grant.authorizationEpoch,
-      scopes: [...authInfo.scopes],
+      scopes: authInfo.scopes.filter((scope) => this.config.scopes.includes(scope)),
       allowedRootIds: [...grant.allowedRootIds],
     };
   }

@@ -110,6 +110,36 @@ test("keeps incomplete root cleanup visible after refresh", async ({ page }) => 
   await expect(page.getByRole("status").filter({ hasText: "后台清理尚未完成" })).toBeVisible();
 });
 
+test("requires a grant choice with multiple clients and labels global revocation", async ({ page }) => {
+  await page.route("**/api/security/root-authorizations", async (route) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    if (payload.grants.length) {
+      payload.grants.push({
+        ...payload.grants[0],
+        grantRef: "grant_abcdef123456",
+        oauthClientRef: "oauth_abcdef123456",
+      });
+    }
+    await route.fulfill({ response, json: payload });
+  });
+  await page.goto(fixture.admin.url);
+  const target = page.getByLabel("目标授权");
+  await expect(target).toHaveValue("");
+  await expect(page.getByRole("button", { name: "确认热授权" })).toHaveCount(0);
+  await target.selectOption("grant_abcdef123456");
+  await expect(page.getByRole("button", { name: "确认热授权" })).toBeVisible();
+  const revoke = page.getByRole("button", { name: "撤销所有 ChatGPT 授权" });
+  await revoke.click();
+  const prompt = page.getByRole("alert").filter({ hasText: "所有账号的连接和令牌" });
+  await prompt.getByRole("button", { name: "取消" }).click();
+  await expect(target).toHaveValue("grant_abcdef123456");
+  await revoke.click();
+  await prompt.getByRole("button", { name: "确认撤销所有授权" }).click();
+  await expect(page.getByText("所有 ChatGPT 授权已撤销。")).toBeVisible();
+  await expect(page.getByText("当前没有活跃的 ChatGPT OAuth 授权。")).toBeVisible();
+});
+
 test("traps keyboard focus and confirms a verified restart", async ({ page }) => {
   await page.goto(fixture.admin.url);
   const restart = page.getByRole("button", { name: "重启服务" });
@@ -236,6 +266,7 @@ async function createFixture(): Promise<Fixture> {
   let restartCount = 0;
   let rootsReloadCount = 0;
   let rootsCleanupPending = 0;
+  let revoked = false;
   let runtimeConfig: {
     widgets: "full" | "changes" | "off";
   } = { widgets: "full" };
@@ -290,7 +321,7 @@ async function createFixture(): Promise<Fixture> {
         return {
           generatedAt: new Date().toISOString(),
           projects,
-          grants: [{
+          grants: revoked ? [] : [{
             grantRef: "grant_123456789abc",
             oauthClientRef: "oauth_123456789abc",
             clientName: "ChatGPT",
@@ -304,7 +335,10 @@ async function createFixture(): Promise<Fixture> {
         };
       },
       expandGrantRootAuthorization: async () => ({ ok: true }),
-      revokeAllClientsAndTokens: async () => ({ ok: true }),
+      revokeAllClientsAndTokens: async () => {
+        revoked = true;
+        return { ok: true };
+      },
     },
   });
 

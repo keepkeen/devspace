@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +10,12 @@ const tests = discoverTestFiles(sourceRoot);
 
 if (tests.length === 0) {
   throw new Error(`No test files were discovered under ${sourceRoot}.`);
+}
+
+// The MCP asset allowlist needs the real Vite manifest, even in headless tests.
+if (!existsSync(join(projectRoot, "dist/ui/.vite/manifest.json"))) {
+  const { build } = await import("vite");
+  await build({ configFile: join(projectRoot, "vite.config.ts"), logLevel: "warn" });
 }
 
 const require = createRequire(import.meta.url);
@@ -30,7 +36,10 @@ for (const testPath of tests) {
     process.exit(1);
   }
   if (result.error) throw result.error;
-  if (result.status !== 0) process.exit(result.status ?? 1);
+  if (result.status !== 0) {
+    console.error(`Test failed: ${displayPath}`);
+    process.exit(result.status ?? 1);
+  }
   completed += 1;
 }
 

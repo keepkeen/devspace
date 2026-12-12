@@ -50,6 +50,8 @@ let receivedUnknownResult = false;
 let currentPayload: MountedPayload | null = null;
 let pendingActionKey: string | null = null;
 let deliveryStatus: { key: string; message: string; error: boolean } | null = null;
+let pendingListing: string | null = null;
+let listingError: string | null = null;
 let privateThreads: PrivateProjectThread[] = [];
 let privateThreadsLoaded = false;
 let privateThreadsLoading = false;
@@ -76,6 +78,8 @@ async function boot(): Promise<void> {
 
   app.ontoolresult = (result) => {
     card = toolResultCard(result) ?? null;
+    pendingListing = null;
+    listingError = null;
     resetPrivateThreadState();
     expanded = card ? isExpandableCard(card) : false;
     receivedUnknownResult = !card;
@@ -97,6 +101,9 @@ async function boot(): Promise<void> {
   };
 
   app.onteardown = async () => {
+    connected = false;
+    card = null;
+    resetPrivateThreadState();
     unmountPayload();
     return {};
   };
@@ -200,12 +207,24 @@ function renderProjectPicker(projectCard: ProjectListCard): void {
   section.append(projects);
 
   const truncationMessage = projectListTruncationMessage(projectCard);
-  if (truncationMessage) {
+  if (projectCard.nextAfterProjectRef) {
+    const next = element("button", {
+      className: "project-action",
+      type: "button",
+      text: pendingListing === "more" ? "Loading…" : "Show more Projects",
+      disabled: pendingListing !== null,
+    });
+    next.addEventListener("click", () => void loadProjectListing());
+    section.append(next);
+  } else if (truncationMessage) {
     section.append(element("div", {
       className: "picker-notice",
       role: "status",
       text: truncationMessage,
     }));
+  }
+  if (listingError) {
+    section.append(element("div", { className: "picker-notice", role: "alert", text: listingError }));
   }
   if (deliveryStatus) {
     section.append(element("div", {
@@ -260,14 +279,18 @@ function renderProjectSection(
     className: "handoff-list",
     ariaLabel: `Saved tasks for ${project.label}`,
   });
-  if (project.tasks === undefined) {
-    tasks.append(element("p", {
-      className: "no-handoffs",
-      text: project.resumableTaskCount === 0
-        ? "No resumable saved tasks."
-        : `${project.resumableTaskCount} resumable saved task${project.resumableTaskCount === 1 ? "" : "s"}; select this Project in chat to load them.`,
-    }));
-  } else if (project.tasks.length === 0) {
+  if (project.tasks === undefined && project.resumableTaskCount > 0) {
+    const load = element("button", {
+      className: "project-action",
+      type: "button",
+      text: pendingListing === project.projectRef
+        ? "Loading…"
+        : `Show saved tasks (${project.resumableTaskCount})`,
+      disabled: pendingListing !== null,
+    });
+    load.addEventListener("click", () => void loadProjectListing(project));
+    tasks.append(load);
+  } else if (!project.tasks?.length) {
     tasks.append(element("p", {
       className: "no-handoffs",
       text: "No resumable saved tasks.",
@@ -280,6 +303,50 @@ function renderProjectSection(
   section.append(tasks);
   section.append(renderPrivateThreadControls(project));
   return section;
+}
+
+async function loadProjectListing(project?: ProjectCardEntry): Promise<void> {
+  const source = card;
+  if (!app || !connected || source?.tool !== "list_projects" || pendingListing !== null) return;
+  if (!project && !source.nextAfterProjectRef) return;
+  pendingListing = project?.projectRef ?? "more";
+  listingError = null;
+  render();
+  try {
+    const result = await app.callServerTool({
+      name: "list_projects",
+      arguments: project
+        ? { projectRef: project.projectRef }
+        : { afterProjectRef: source.nextAfterProjectRef },
+    });
+    // A host can reuse the iframe for a different tool result while we wait.
+    if (source !== card) return;
+    const page = toolResultCard(result);
+    if (page?.tool !== "list_projects") throw new Error("Invalid Project list.");
+    if (project) {
+      const [selected] = page.projects;
+      if (page.projects.length !== 1 || selected?.projectRef !== project.projectRef || !selected.tasks) {
+        throw new Error("Unexpected Project in task list.");
+      }
+      project.tasks = selected.tasks;
+      project.resumableTaskCount = selected.resumableTaskCount;
+    } else {
+      const refs = new Set(source.projects.map((entry) => entry.projectRef));
+      if (page.projects.some((entry) => refs.has(entry.projectRef) || entry.tasks !== undefined)) {
+        throw new Error("Unexpected Project page.");
+      }
+      source.projects.push(...page.projects);
+      source.truncated = page.truncated;
+      source.nextAfterProjectRef = page.nextAfterProjectRef;
+    }
+  } catch {
+    if (source === card) listingError = "Could not load this list. Retry or ask ChatGPT to refresh Projects.";
+  } finally {
+    if (source === card) {
+      pendingListing = null;
+      render();
+    }
+  }
 }
 
 function renderPrivateThreadControls(project: ProjectCardEntry): HTMLElement {

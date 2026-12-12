@@ -139,8 +139,9 @@ DEVSPACE_OAUTH_SCOPES=project:read,project:write,process:execute node dist/cli.j
 ```
 
 For a read-only connection, use `DEVSPACE_OAUTH_SCOPES=project:read`. After
-changing scopes, restart the service, Refresh the ChatGPT connection, and
-authorize again. Existing grants are never silently expanded.
+changing scopes, restart the service and refresh the ChatGPT tool list. The
+server enforces its configured limits on existing tokens, too. A capability
+not already granted to the connection requires a new authorization.
 
 Keep both `serve` and the tunnel from the previous step running. Use a third
 terminal for the health checks below, and leave the first two processes running
@@ -198,8 +199,14 @@ After connecting, send a prompt like this:
 
 A complete success means ChatGPT selects or opens the correct Project, loads its
 root instructions, reads both files, and returns a summary grounded in their
-contents. The model handles `list_projects → open/resume → hydrate`; other
-Project tools remain gated until root instructions are complete.
+contents. A single Project can open directly. With multiple Projects, call
+`list_projects` first. Continue with `hydrate` only if `open` or `resume` returns
+a `nextCursor`. Other Project tools remain gated until root instructions are complete.
+
+In the default `widgets=full` mode the picker can load more Projects and show
+saved tasks for a selected Project without starting an execution or sending a
+chat message. Clicking a task sends a resume request to ChatGPT using opaque
+references, without copying the task title or summary into the message.
 
 Once the read-only path works, try a small reviewable edit:
 
@@ -371,6 +378,19 @@ to one active ChatGPT OAuth grant. This additive-only action preserves the
 existing access token, refresh token, and MCP session and takes effect on the
 next tool call; it does not expand other clients and cannot hot-remove access.
 Other configuration changes usually require a backend restart.
+
+With multiple active grants, choose a target before adding Projects. Global
+revocation affects **all accounts**. Removing a Project from the global list
+closes its executions and retires tracked processes without deleting local
+files. An approved parent directory can still provide access to child files.
+Re-adding the same path can make it visible to previously authorized grants
+again, but does not revive closed executions.
+
+To diagnose missing tools, run `node dist/cli.js audit --event tool_access_denied`.
+`server_scope_disabled` means the backend does not offer a required scope.
+`grant_scope_missing` means the connection lacks it. If a retry returns
+`operation_context_changed`, inspect the original output or files before
+submitting a new operation.
 
 The repository includes a
 [one-shot deployment helper](./docs/macos-launchd-deployment.md) for an already

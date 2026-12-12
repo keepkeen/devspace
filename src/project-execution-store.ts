@@ -484,6 +484,14 @@ export class ProjectExecutionStore {
     `).all(...authorizationValues(auth)) as ProjectExecutionRow[]).map(mapRow);
   }
 
+  isOpen(executionId: string): boolean {
+    this.assertOpen();
+    return Boolean(this.database.sqlite.prepare(`
+      select 1 from project_executions
+      where execution_id = ? and status in ('provisioning', 'active')
+    `).get(boundedString(executionId, "executionId", MAX_ID_LENGTH)));
+  }
+
   listOpen(): ProjectExecution[] {
     this.assertOpen();
     return (this.database.sqlite.prepare(`

@@ -163,7 +163,9 @@ Executions and processes remain grant-local. Saved Tasks are the deliberate
 exception: they are shared only among grants that currently authorize the same
 Project, as described above.
 
-The public OAuth scopes are fixed:
+The server caps every request at the configured scopes, even for a token
+issued before a restart. Enabling a scope does not add it to an existing
+grant. The public OAuth scopes are fixed:
 
 | Scope | Authority |
 | --- | --- |
@@ -184,8 +186,13 @@ CSRF-protected, authenticated through a domain-separated internal control token,
 and audited with privacy-safe client/grant references. It deliberately preserves
 the grant epoch and bearer tokens, so a token already held by that client gains
 the newly approved Project on its next request. Global allowed-root changes never
-perform this expansion automatically. Project removal is excluded from this hot
-path because it also requires execution, process, and workspace cleanup.
+grant a previously unapproved Project to an explicit grant. Removing a global
+root retires executions and tracked processes for that exact Project, including
+managed worktrees, even when an ancestor is still approved. It does not delete
+checkout files, worktrees, or stored grant root IDs. Re-adding the same canonical
+root can restore its visibility to previously approved grants. A parent root
+still permits ordinary file access below it. For permanent revocation, revoke
+the appropriate grant instead of hiding a child Project from the list.
 
 ## Public and local listeners
 
@@ -311,6 +318,10 @@ For a Project whose root exactly equals its Git top level, an authorized caller
 may explicitly request a managed worktree during open. Authorization remains
 anchored to the source Project. Users may also ask the model to manage Git
 through ordinary commands, subject to the full command-security boundary above.
+Creating and removing managed worktrees requires write access. DevSpace disables
+Git hooks and fsmonitor for its worktree commands. Cleanup refuses a changed
+branch, detached HEAD, uncommitted changes, untracked files, and ignored files.
+It never force-deletes a branch, and retains branches with new commits.
 
 With `source:"repository"`, `show_changes` reads the current staged, unstaged,
 and untracked diff only when the approved Project root is exactly the Git top

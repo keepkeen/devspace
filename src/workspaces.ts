@@ -20,6 +20,7 @@ import {
 } from "./project-instructions.js";
 import {
   AccessDeniedError,
+  assertAllowedDirectory,
   assertAllowedPath,
   isPathInsideRoot,
   resolveAllowedPath,
@@ -335,6 +336,7 @@ export class WorkspaceRegistry {
     content: string;
   }>();
   private readonly pendingSessionClosures = new Map<string, WorkspaceSession>();
+  private canonicalAllowedRoots: Set<string>;
   private readonly instructionIoHooks: InstructionIoHooks;
   private expiredSessionScanCursor: WorkspaceSessionCursor | undefined;
 
@@ -342,6 +344,11 @@ export class WorkspaceRegistry {
     private readonly config: ServerConfig,
     private readonly store?: WorkspaceStore,
   ) {
+    // Keep a stable snapshot: the server retains configured (possibly aliased)
+    // paths for display, and a symlink may change between reloads.
+    this.canonicalAllowedRoots = new Set(config.allowedRoots.map((path) =>
+      tryRealpathSync(path) ?? resolve(path)
+    ));
     this.instructionIoHooks =
       (config as ServerConfigWithInstructionIoTestHooks).instructionIoHooksForTests ?? {};
     this.rootLocks = new WorkspaceRootLockManager({
@@ -683,14 +690,21 @@ export class WorkspaceRegistry {
     return computeSkillRevision(realpathSync(workspace.root), workspace.skills);
   }
 
-  applyAllowedRoots(nextRoots: string[]): AllowedRootsUpdateResult {
-    const previous = [...this.config.allowedRoots];
-    const normalized = normalizeAllowedRoots(nextRoots, previous);
-    const changed = !sameStringArray(previous, normalized);
+  applyAllowedRoots(
+    nextRoots: string[],
+    retiredProjects: AllowedRootsUpdateResult["invalidated"] = [],
+  ): AllowedRootsUpdateResult {
+    const previousSet = this.canonicalAllowedRoots;
+    const normalized = normalizeAllowedRoots(nextRoots, this.config.allowedRoots);
+    const nextSet = new Set(normalized);
+    const added = normalized.filter((root) => !previousSet.has(root)).length;
+    const removed = [...previousSet].filter((root) => !nextSet.has(root)).length;
+    const changed = added > 0 || removed > 0;
     if (changed) {
       // Publish the new authorization snapshot before inspecting or closing old
       // sessions so no new operation can enter a root that was just removed.
       this.config.allowedRoots = normalized;
+      this.canonicalAllowedRoots = nextSet;
     }
     const sessions = this.store?.listActiveSessions?.() ?? Array.from(this.workspaces.values()).map(
       (workspace): WorkspaceSession => ({
@@ -705,8 +719,12 @@ export class WorkspaceRegistry {
         lastUsedAt: new Date(workspace.lastUsedAt).toISOString(),
       }),
     );
+    const retired = new Set(retiredProjects.map(({ workspaceId, connectionPrincipalId }) =>
+      workspaceIdentity(workspaceId, connectionPrincipalId)
+    ));
     const revoked = sessions.filter(
-      (session) => !this.workspaceRootAllowed(session.root),
+      (session) => retired.has(workspaceIdentity(session.id, session.connectionPrincipalId)) ||
+        !this.workspaceRootAllowed(session.root),
     );
     for (const session of revoked) {
       this.pendingSessionClosures.set(workspaceIdentity(session.id, session.connectionPrincipalId), session);
@@ -744,12 +762,10 @@ export class WorkspaceRegistry {
       }
     }
 
-    const previousSet = new Set(previous);
-    const nextSet = new Set(normalized);
     return {
       changed,
-      added: normalized.filter((root) => !previousSet.has(root)).length,
-      removed: previous.filter((root) => !nextSet.has(root)).length,
+      added,
+      removed,
       persistenceFailures,
       invalidated: pendingClosures.map(({ id, connectionPrincipalId }) => ({
         workspaceId: id,
@@ -1168,9 +1184,9 @@ export class WorkspaceRegistry {
 
   resolveWorkingDirectory(workspace: Workspace, workingDirectory: string | undefined): string {
     const directory = workingDirectory
-      ? this.confineWorkspacePath(workspace, workingDirectory)
+      ? this.resolvePath(workspace, workingDirectory)
       : workspace.root;
-    return assertAllowedPath(realpathSync(directory), [realpathSync(workspace.root)]);
+    return assertAllowedDirectory(directory, [workspace.root]);
   }
 
   /**
@@ -2170,10 +2186,6 @@ function normalizeAllowedRoots(roots: string[], previouslyAllowedRoots: string[]
   })));
   if (normalized.length === 0) throw new Error("At least one allowed root is required.");
   return normalized;
-}
-
-function sameStringArray(left: string[], right: string[]): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 function validateWorkspaceAlias(alias: string): string {

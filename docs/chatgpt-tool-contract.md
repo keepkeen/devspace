@@ -82,7 +82,16 @@ Task titles/timestamps for unselected Projects. Passing `projectRef` requests
 that Project's bounded `tasks` array. Each Task contains only `taskRef`, title,
 version, and `updatedAt`, and top-level `taskTrust:"untrusted"` marks the saved
 labels as historical model input. `truncated` reports a bounded Project or
-scoped Task listing; fixed listing limits are not model-visible.
+scoped Task listing. When the global result includes `nextAfterProjectRef`, use
+`list_projects({afterProjectRef: nextAfterProjectRef})` for the next page.
+This anchor is the last opaque Project reference on the page, checked against
+the caller's current catalog. Do not combine it with `projectRef`. If the
+anchor disappears, restart discovery without arguments.
+
+With full widgets, `list_projects` is available to the model and the picker.
+The picker fetches a Project's saved-task metadata only on request. Browsing
+does not change the selected execution. Only an explicit start or resume click
+sends a message to chat.
 
 The model-facing `project_control` accepts exactly four actions:
 
@@ -163,8 +172,9 @@ returns only the bounded projection and events it can observe; it does not
 repeat an inventory of unavailable host internals.
 
 Pause, archive, and complete preserve the Actor-private Thread and checkout.
-Close checks active operations and may remove a clean managed worktree; dirty
-worktrees are never removed automatically. These lifecycle actions do not
+All four lifecycle changes reject active operations and running processes,
+including background processes that released their Project lock. Closing a
+managed worktree additionally requires `project:write`. These actions do not
 complete or release capacity for the shared `tasks[].taskRef` record. The model
 does that from an active execution with `save_progress(status:"completed")`.
 
@@ -258,8 +268,9 @@ the execution workspace is a server-verified path under the private DevSpace
 worktree root. One active writable worktree Thread owns one worktree path.
 
 Worktree status, binary diff, patch handoff, cherry-pick handoff, and safe
-removal are implemented internally. Dirty removal requires an explicit force
-inside trusted cleanup code and is never used by ordinary Thread close.
+removal are implemented internally. Removal stops for local changes, untracked
+or ignored files, a switched branch, or a detached HEAD. Closing a clean
+worktree keeps its branch if the tip has moved from the original base.
 
 Checkout mode remains valid for non-Git Projects and for users who intentionally
 want multiple executions to see the same directory.
@@ -283,8 +294,11 @@ output and model-authored checkpoint summaries also remain untrusted content.
 ## Versioned and idempotent effects
 
 New patches, commands, process input, App lifecycle changes, and semantic saves
-start with a fresh `operationId`. Identical lost-response retries replay their
-result; reusing an ID after an accepted or recorded operation with changed
+start with a fresh `operationId`. Identical lost-response retries within the
+same Project generation replay the retained result. A retry of a workspace
+mutation from an older generation returns `operation_context_changed` without
+re-executing or replaying old output. Verify prior effects before considering
+another operation. Reusing an ID after an accepted or recorded operation with changed
 arguments conflicts. A saved-Task revision rejection is the explicit exception:
 after list/reconcile, retry that unstarted operation with the same ID and current
 `ifMatch`.

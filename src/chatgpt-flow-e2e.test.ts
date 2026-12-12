@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -11,6 +11,7 @@ import { AuditEventStore, type AuditEventQuery } from "./audit-events.js";
 import { loadConfig } from "./config.js";
 import { DEVSPACE_CAPABILITY_SCOPES } from "./oauth-scopes.js";
 import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
+import { ProjectExecutionStore } from "./project-execution-store.js";
 import { createServer } from "./server.js";
 
 const root = await mkdtemp(join(tmpdir(), "devspace-chatgpt-flow-"));
@@ -20,6 +21,7 @@ const publicBaseUrl = "http://127.0.0.1:7676";
 const accessToken = "chatgpt-flow-access-token";
 const clients: Client[] = [];
 let failNextInstructionContextRead = false;
+let onNextInstructionRead: (() => void) | undefined;
 
 await mkdir(projectRoot, { recursive: true });
 await writeFile(
@@ -48,6 +50,8 @@ config.logging.auditSink = (entry) => auditEntries.push(entry);
   };
 }).instructionIoHooksForTests = {
   beforeFileOpen() {
+    onNextInstructionRead?.();
+    onNextInstructionRead = undefined;
     if (!failNextInstructionContextRead) return;
     failNextInstructionContextRead = false;
     throw new Error("injected instruction context read failure");
@@ -65,6 +69,7 @@ try {
     arguments: {},
   });
   assertSucceeded(listed);
+  assert.equal(queryAudit({ event: "tool_call", tool: "list_projects" })[0]?.details.success, true);
   const projects = (listed.structuredContent as {
     projects?: Array<{ projectRef?: unknown; label?: unknown }>;
   } | undefined)?.projects ?? [];
@@ -103,6 +108,57 @@ try {
     } | undefined)?.thread?.threadRef ?? "",
   );
   assert.match(subjectThreadRef, /^pth1_/u);
+
+  // Drop the response during hydration, before SDK dispatch. A request that
+  // never reached its handler must not mutate the checkout after disconnect.
+  active.httpServer.once("request", (_req, res) => {
+    onNextInstructionRead = () => res.destroy();
+  });
+  await assert.rejects(fetch(new URL("/mcp", active.origin), {
+    method: "POST",
+    headers: {
+      accept: "application/json, text/event-stream",
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-06-18",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0", id: 101, method: "tools/call",
+      params: {
+        name: "exec_command",
+        arguments: {
+          operationId: "disconnected-before-dispatch",
+          program: process.execPath,
+          args: ["-e", "require('node:fs').writeFileSync('abandoned.txt', 'unexpected')"],
+        },
+        _meta: subjectMeta,
+      },
+    }),
+  }));
+  const deadline = Date.now() + 3_000;
+  while (!queryAudit({ event: "tool_dispatch_skipped", tool: "exec_command" }).length) {
+    assert.ok(Date.now() < deadline, "disconnected request should have been skipped before dispatch");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(queryAudit({ event: "tool_call", tool: "exec_command" }).length, 0);
+  await assert.rejects(access(join(projectRoot, "abandoned.txt")), { code: "ENOENT" });
+
+  for (const workingDirectory of ["missing-dir", "payload.txt"]) {
+    const invalidDirectory = await first.callTool({
+      name: "exec_command",
+      arguments: {
+        operationId: `invalid-cwd-${workingDirectory}`,
+        program: process.execPath,
+        args: ["--version"],
+        workingDirectory,
+      },
+      _meta: subjectMeta,
+    });
+    assertErrorCode(invalidDirectory, "path_denied");
+    const failure = (invalidDirectory.structuredContent as { error: Record<string, unknown> }).error;
+    assert.equal(failure.phase, "not_started");
+    assert.equal(failure.effectsKnown, true);
+  }
 
   const subjectCommand = await first.callTool({
     name: "exec_command",
@@ -423,6 +479,21 @@ try {
   assert.equal(typeof backgroundState?.outputId, "string");
   assert.equal(backgroundState?.background, true);
   assert.equal(backgroundState?.projectLockReleased, true);
+  const activeThread = await reconnected.callTool({
+    name: "project_thread_control", arguments: { action: "resolve" }, _meta: mainMeta,
+  });
+  assertSucceeded(activeThread);
+  const { threadRef, version } = (activeThread.structuredContent as {
+    thread: { threadRef: string; version: number };
+  }).thread;
+  for (const action of ["pause", "archive", "complete", "close"]) {
+    const result = await reconnected.callTool({
+      name: "project_thread_control",
+      arguments: { action, threadRef, ifMatch: version, operationId: `busy-${action}` },
+      _meta: mainMeta,
+    });
+    assertErrorCode(result, "project_busy");
+  }
   const backgroundToolCall = queryAudit({ event: "tool_call", tool: "exec_command" })[0];
   assert.equal(backgroundToolCall?.details.background, true);
   assert.equal(backgroundToolCall?.details.projectLockReleased, true);
@@ -658,6 +729,23 @@ try {
     JSON.stringify(historyAfterRestart.structuredContent),
     /patched-by-devspace\.txt/u,
   );
+
+  // The execution can retire while the workspace is asynchronously opening.
+  const executions = new ProjectExecutionStore(stateDir);
+  try {
+    onNextInstructionRead = () => {
+      for (const execution of executions.listOpen()) executions.close(execution.executionId);
+    };
+    const closedDuringRead = await afterRestart.callTool({
+      name: "read_files",
+      arguments: { files: [{ path: "payload.txt" }] },
+      _meta: mainMeta,
+    });
+    assertErrorCode(closedDuringRead, "project_execution_not_found");
+    assert.doesNotMatch(JSON.stringify(closedDuringRead), /chatgpt-flow-ready/u);
+  } finally {
+    executions.close();
+  }
 } finally {
   for (const client of clients.reverse()) await closeClient(client);
   await active?.close().catch(() => undefined);
@@ -712,6 +800,7 @@ function seedAccessToken(): void {
 
 async function startServer(): Promise<{
   origin: URL;
+  httpServer: HttpServer;
   close: () => Promise<void>;
 }> {
   const running = createServer(config);
@@ -719,6 +808,7 @@ async function startServer(): Promise<{
   const origin = await listen(httpServer);
   return {
     origin,
+    httpServer,
     close: async () => {
       await closeHttpServer(httpServer);
       await running.close();
